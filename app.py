@@ -13,6 +13,8 @@ from flask import Flask, render_template, request, redirect, url_for, Response, 
 from flask import send_from_directory
 from werkzeug.utils import secure_filename
 import os
+import csv
+import gzip
 import json
 import pandas as pd
 import ast
@@ -174,6 +176,49 @@ def _structure_image_index():
     return index
 
 
+AMINO_ACIDS_THREE = {
+    'A': 'Ala', 'R': 'Arg', 'N': 'Asn', 'D': 'Asp', 'C': 'Cys', 'Q': 'Gln', 'E': 'Glu', 'G': 'Gly',
+    'H': 'His', 'I': 'Ile', 'L': 'Leu', 'K': 'Lys', 'M': 'Met', 'F': 'Phe', 'P': 'Pro', 'S': 'Ser',
+    'T': 'Thr', 'W': 'Trp', 'Y': 'Tyr', 'V': 'Val', 'U': 'Sec', 'O': 'Pyl',
+}
+
+
+def load_catalytic_sites(catalytic_path, alignment_path):
+    """M-CSA catalytic sites of a dataset (from scripts/build_catalytic_sites.py), with the
+    amino acid of every sequence at each site read from the alignment file.
+
+    The stored record holds only the sites and their alignment columns; here the column of
+    each site is cut out of the alignment, so `values` maps tip -> one three-letter code
+    (or 'gap') per site. Returns None when the record or the alignment cannot be used.
+    """
+    with open(catalytic_path) as f:
+        record = json.load(f)
+    sites = record.get('sites') or []
+    if not sites or not alignment_path or not os.path.exists(alignment_path):
+        return None
+    columns = [site['column'] - 1 for site in sites]
+    values = {}
+    for seq in SeqIO.parse(alignment_path, 'fasta'):
+        row = str(seq.seq)
+        cells = []
+        for col in columns:
+            letter = row[col].upper() if col < len(row) else '-'
+            cells.append('gap' if letter in '-.' else AMINO_ACIDS_THREE.get(letter, letter))
+        values[seq.id] = cells
+    # the columns belong to the alignment the record was built from; if the reference
+    # residues are no longer there, the alignment changed and the record must be rebuilt
+    for i, site in enumerate(sites):
+        for e in site.get('evidence', []):
+            got = values[e['tip']][i] if e['tip'] in values else None
+            col = columns[i]
+            if got != e['residue'][:3]:
+                logging.getLogger(__name__).warning(f"{catalytic_path}: {e['residue']} of {e['uniprot']} is {got} in the alignment "
+                                   f"(column {col + 1}); rebuild the catalytic sites for this dataset")
+                return None
+    record['values'] = values
+    return record
+
+
 def find_structure_images(df):
     """Structure images available for the IDs in a dataset's annotation table.
 
@@ -203,6 +248,115 @@ def find_structure_images(df):
                             result[kind][raw] = index[kind][cand]
                             break
     return result
+
+
+MITE_ID_RE = re.compile(r'MITE\d{7}')
+_MITE_INDEX = None
+
+
+def mite_index(database_dir):
+    """{MITE ID: [{'dataset_id', 'leaf_id', 'source', 'n_proteins', 'primary'}, ...]}, primary first.
+
+    Read once from <database>/mite_index.tsv (made by scripts/build_mite_index.py);
+    restart the app after rebuilding the index. Empty if the file is missing.
+    """
+    global _MITE_INDEX
+    if _MITE_INDEX is not None:
+        return _MITE_INDEX
+    index = {}
+    path = os.path.join(database_dir, 'mite_index.tsv')
+    try:
+        with open(path, newline='') as handle:
+            for row in csv.DictReader(handle, delimiter='\t'):
+                row['primary'] = row.get('primary') == '1'
+                row['n_proteins'] = int(row['n_proteins']) if (row.get('n_proteins') or '').isdigit() else None
+                index.setdefault(row.pop('mite_id'), []).append(row)
+    except OSError:
+        logging.getLogger(__name__).warning(f"No MITE index at {path}; run scripts/build_mite_index.py")
+    for entries in index.values():
+        entries.sort(key=lambda r: not r['primary'])
+    _MITE_INDEX = index
+    return index
+
+
+# MITE annotation fields, by normalised column name, in the order they are shown.
+# Curated and automatic datasets name them differently; whichever are present are used.
+MITE_ANNOTATION_FIELDS = ['enzymename', 'genename', 'tailoring', 'functioncategory', 'description',
+                          'enzymefunction', 'reactiondescription', 'cofactorsorganic', 'cofactorsinorganic',
+                          'product', 'mibigid', 'mibig']
+EMBED_LABEL = 'Tip label'
+
+
+def embed_metadata(df):
+    """The small annotation table sent to an embedded tree.
+
+    Keeps the tip ID, a tip label (the MITE ID for MITE entries, the species for every other
+    tip), the species, and the MITE annotation fields, filled for MITE entries only.
+    Returns (table, columns in display order, the MITE annotation columns).
+    """
+    norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
+    mite_cols = [c for c in df.columns if norm[c] in ('mite', 'miteid')]
+    species_col = next((c for c in df.columns if norm[c] == 'species'), None)
+    out = pd.DataFrame({'ID': df['ID'].astype(str)})
+    mite_ids = pd.Series([''] * len(df), index=df.index)
+    for col in mite_cols:
+        found = df[col].astype(str).map(lambda v: ', '.join(MITE_ID_RE.findall(v)))
+        mite_ids = mite_ids.where(mite_ids != '', found)
+    is_mite = mite_ids != ''
+    species = df[species_col].where(df[species_col].notna(), None) if species_col else pd.Series([None] * len(df), index=df.index)
+    out[EMBED_LABEL] = mite_ids.where(is_mite, species)
+    out['MITE_ID'] = mite_ids.where(is_mite, None)
+    if species_col:
+        out['Species'] = species
+    annotation_cols = ['MITE_ID']
+    used = set()
+    for field in MITE_ANNOTATION_FIELDS:
+        col = next((c for c in df.columns if norm[c] == field and c not in used), None)
+        if col is None:
+            continue
+        values = df[col].where(is_mite & df[col].notna(), None)
+        values = values.where(values.astype(str).str.strip().str.lower() != 'no description', None)
+        if values.notna().any():
+            used.add(col)
+            out[col] = values
+            annotation_cols.append(col)
+    columns = [EMBED_LABEL] + (['Species'] if species_col else []) + annotation_cols
+    return out, columns, annotation_cols
+
+
+# fields of the one-line summary on a MITE callout: enzyme · tailoring · description (first one present of each)
+MITE_SUMMARY_FIELDS = [('enzymename', 'genename'), ('tailoring', 'functioncategory'), ('description',)]
+
+
+def find_mite_entries(df):
+    """[{'tip', 'mite', 'summary'}] for every MITE ID in a dataset's annotation table.
+
+    summary is e.g. 'AviG4 · Methylation · O-methyltransferase', for the callout cards on the tree.
+    """
+    norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
+    columns = [c for c in df.columns if norm[c] in ('mite', 'miteid')]
+    if not columns or 'ID' not in df.columns:
+        return []
+    summary_cols = []
+    for options in MITE_SUMMARY_FIELDS:
+        col = next((c for f in options for c in df.columns if norm[c] == f), None)
+        if col:
+            summary_cols.append(col)
+    entries = []
+    for col in columns:
+        for idx, value in df[col].dropna().astype(str).items():
+            ids = MITE_ID_RE.findall(value)
+            if not ids:
+                continue
+            parts = []
+            for scol in summary_cols:
+                v = df.at[idx, scol]
+                v = '' if v is None or v != v else str(v).strip()
+                if v and v.lower() != 'no description' and v not in parts:
+                    parts.append(v)
+            for mite_id in ids:
+                entries.append({'tip': str(df.at[idx, 'ID']), 'mite': mite_id, 'summary': ' · '.join(parts)})
+    return entries
 
 
 def build_bootstrap_mapping(original_nwk, jplace_nwk):
@@ -816,9 +970,11 @@ def register_routes(app):
     @app.route('/phylotree_render_legacy', methods=['POST','GET'], endpoint='tree_renderer_legacy')
     @app.route('/phylotree_v2', methods=['GET'], endpoint='tree_renderer_v2')
     @app.route('/phylotree_render', methods=['POST','GET'])
-    def tree_renderer():
+    def tree_renderer(embed_dataset_id=None, embed=False):
         template_name = 'phylotree_render.html' if request.path.startswith('/phylotree_render_legacy') else 'tree_v2.html'
-        dataset_id = request.args.get('dataset_id')
+        dataset_id = embed_dataset_id or request.args.get('dataset_id')
+        # ?mite=MITE0000048: mark every MITE entry of the tree, this one most of all, and zoom to it
+        mite_focus = (request.args.get('mite') or '').strip().upper() or None
         superfamilyName = request.args.get('superfamily')
         datasetName = request.args.get('dataset')
         
@@ -856,8 +1012,10 @@ def register_routes(app):
                     error_msg = f"Dataset '{datasetName}' not found in superfamily '{superfamilyName}'"
                 else:
                     error_msg = "Missing dataset identification parameters"
-                
+
                 app.logger.error(error_msg)
+                if embed:
+                    return render_template('embed_message.html', message=error_msg), 404
                 return render_template('error.html', error_message=error_msg), 404
             
             # Get file paths from the dataset record
@@ -908,29 +1066,52 @@ def register_routes(app):
             # Read metadata
             app.logger.info(f"Reading metadata file: {metadata_path}")
             df = pd.read_csv(metadata_path, sep='\t')
-            metadata_json = df.to_json(orient='records')
-            
             app.logger.info(f"Metadata loaded: {len(df)} rows, {len(df.columns)} columns")
             app.logger.debug(f"Metadata columns: {metadata_columns}")
+
+            # an embedded tree gets only the tip labels and the MITE annotations, not the whole table
+            full_df = df
+            default_tip_label = dataset.get('default_tip_label')
+            mite_columns = []
+            if embed:
+                df, metadata_columns, mite_columns = embed_metadata(full_df)
+                default_tip_label = EMBED_LABEL
+                # empty fields left out: most tips have no MITE annotations
+                metadata_json = json.dumps([{k: v for k, v in row.items() if v is not None and v == v}
+                                            for row in df.to_dict(orient='records')], separators=(',', ':'))
+            else:
+                metadata_json = df.to_json(orient='records')
 
             structure_images = find_structure_images(df) if template_name == 'tree_v2.html' else None
 
             # catalytic sites from M-CSA, placed on the alignment by scripts/build_catalytic_sites.py
             catalytic_sites = None
             catalytic_path = os.path.join(os.path.dirname(metadata_path), f"{dataset['id']}_catalytic.json")
-            if template_name == 'tree_v2.html' and os.path.exists(catalytic_path):
+            if template_name == 'tree_v2.html' and not embed and os.path.exists(catalytic_path):
                 try:
-                    with open(catalytic_path) as f:
-                        catalytic_sites = json.load(f)
+                    alignment_link = dataset.get('alignment')
+                    catalytic_sites = load_catalytic_sites(
+                        catalytic_path, os.path.join(database_dir, alignment_link) if alignment_link else None)
                 except Exception as ce:
                     app.logger.warning(f"Catalytic site file could not be read: {ce}")
 
+            mite = None
+            if template_name == 'tree_v2.html' and (embed or mite_focus):
+                entries = find_mite_entries(full_df)
+                focus = mite_focus if any(e['mite'] == mite_focus for e in entries) else None
+                others = [r['dataset_id'] for r in mite_index(database_dir).get(focus, [])
+                          if r['dataset_id'] != dataset['id']] if focus else []
+                mite = {'focus': focus, 'entries': entries, 'otherDatasets': sorted(set(others)),
+                        'columns': mite_columns}
+
             return render_template(template_name,
+                             embed=embed,
+                             mite=mite,
                              dataset_id=dataset['id'],
                              structure_images=structure_images,
                              catalytic_sites=catalytic_sites,
                              tree_model=dataset.get('tree_model'),
-                             default_tip_label=dataset.get('default_tip_label'),
+                             default_tip_label=default_tip_label,
                              nwk_data=tree_content,
                              metadata=metadata_json,
                              metadata_list=metadata_columns,
@@ -949,6 +1130,75 @@ def register_routes(app):
             app.logger.error(f"Error in tree_renderer: {e}", exc_info=True)
             return render_template('error.html', 
                              error_message=f"Error loading tree data: {str(e)}"), 500
+    # ---------- embedding in other websites ----------
+    #
+    # /embed/tree/<PT id>      a tree, as a page made to sit in an <iframe> on another site
+    # /embed/mite/<MITE id>    the tree that holds this MITE entry, zoomed to it
+    # /api/mite/<MITE id>      where a MITE entry is, as JSON
+    #
+    # Which sites may frame these pages: EMBED_FRAME_ANCESTORS in the config (default: any).
+
+    def _embed_headers(response):
+        ancestors = app.config.get('EMBED_FRAME_ANCESTORS', '*')
+        response.headers['Content-Security-Policy'] = f"frame-ancestors {ancestors}"
+        response.headers.pop('X-Frame-Options', None)
+        return response
+
+    @app.route('/embed/tree/<dataset_id>')
+    def embed_tree(dataset_id):
+        result = tree_renderer(embed_dataset_id=dataset_id, embed=True)
+        response = app.make_response(result)
+        return _embed_headers(response)
+
+    @app.route('/embed/mite/<mite_id>')
+    def embed_mite(mite_id):
+        mite_id = mite_id.strip().upper()
+        entries = mite_index(app.config['DATABASE_DIR']).get(mite_id)
+        if not entries:
+            response = app.make_response((render_template(
+                'embed_message.html', message=f"{mite_id} is not in any PhyloNaP tree yet."), 404))
+            return _embed_headers(response)
+        args = request.args.to_dict()
+        args['mite'] = mite_id
+        return redirect(url_for('embed_tree', dataset_id=entries[0]['dataset_id'], **args))
+
+    @app.route('/api/mite/<mite_id>')
+    def api_mite(mite_id):
+        mite_id = mite_id.strip().upper()
+        entries = mite_index(app.config['DATABASE_DIR']).get(mite_id)
+        if not entries:
+            response = jsonify({'mite_id': mite_id, 'error': 'not found'})
+            response.status_code = 404
+        else:
+            primary = entries[0]
+            response = jsonify({
+                'mite_id': mite_id,
+                'dataset_id': primary['dataset_id'],
+                'leaf_id': primary['leaf_id'],
+                'embed_url': url_for('embed_mite', mite_id=mite_id, _external=True),
+                'tree_url': url_for('tree_renderer', dataset_id=primary['dataset_id'], mite=mite_id, _external=True),
+                'other_datasets': [{'dataset_id': r['dataset_id'], 'leaf_id': r['leaf_id']} for r in entries[1:]],
+            })
+        response.headers['Access-Control-Allow-Origin'] = '*'
+        return response
+
+    @app.after_request
+    def compress_response(response):
+        """gzip text responses: a large tree page is several times smaller over the network."""
+        if (response.direct_passthrough or response.status_code < 200 or response.status_code >= 300
+                or 'Content-Encoding' in response.headers
+                or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()
+                or not (response.mimetype or '').startswith(('text/', 'application/json', 'application/javascript'))):
+            return response
+        data = response.get_data()
+        if len(data) < 2048:
+            return response
+        response.set_data(gzip.compress(data, compresslevel=6))
+        response.headers['Content-Encoding'] = 'gzip'
+        response.headers['Content-Length'] = str(len(response.get_data()))
+        response.vary.add('Accept-Encoding')
+        return response
+
     @app.route('/download/alignment/<dataset_id>')
     def download_alignment(dataset_id):
         try:

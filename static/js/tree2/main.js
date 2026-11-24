@@ -56,7 +56,16 @@ function findIdColumn(metadata, root) {
   if (best) for (const row of metadata) { row.ID = row[best]; delete row[best]; }
 }
 
-const REFERENCE_COLUMN = 'M-CSA reference';
+/**
+ * Catalytic sites come from M-CSA (built by scripts/build_catalytic_sites.py) or from a curated
+ * analysis (e.g. structure models). These name the source and its reference proteins either way.
+ */
+const isMcsa = (cat) => cat.source === 'M-CSA';
+const sourceLabel = (cat) => (isMcsa(cat) ? 'M-CSA' : cat.source_label || 'curated analysis');
+// a reference protein is known by its UniProt ID, or by its tip when it has none
+const refKey = (x) => x.uniprot || x.tip;
+const shortEnzymeName = (ref) => (ref.enzyme_name || '').split(/[,;]/)[0].trim();
+const refLabel = (ref) => ref.uniprot || shortEnzymeName(ref) || ref.tip;
 const AMINO_ACID_COLORS = {};
 ['Cys', 'His', 'Ser', 'Thr', 'Asp', 'Glu', 'Lys', 'Arg', 'Tyr', 'Asn', 'Gln', 'Phe', 'Trp', 'Met', 'Gly', 'Ala', 'Pro', 'Val', 'Leu', 'Ile']
   .forEach((aa, i) => { AMINO_ACID_COLORS[aa] = PALETTE[i]; });
@@ -73,6 +82,8 @@ function addCatalyticColumns(data) {
   const taken = new Set();
   for (const row of data.metadata) for (const k in row) taken.add(k);
   const names = cat.sites.map((site) => (taken.has(site.name) ? site.name + ' (catalytic site)' : site.name));
+  const refColumn = isMcsa(cat) ? 'M-CSA reference' : 'Site reference';
+  const refOf = new Map(cat.references.map((ref) => [refKey(ref), ref]));
   for (const tip in cat.values) {
     let row = rowOf.get(tip);
     if (!row) { row = { ID: tip }; data.metadata.push(row); rowOf.set(tip, row); }
@@ -80,21 +91,24 @@ function addCatalyticColumns(data) {
   }
   for (const ref of cat.references) {
     const row = rowOf.get(ref.tip);
-    if (row) row[REFERENCE_COLUMN] = ref.uniprot;
+    if (row) row[refColumn] = refLabel(ref);
   }
   const tips = new Map();
   cat.sites.forEach((site, i) => {
-    const lines = site.evidence.map((e) => e.residue + ' of ' + e.uniprot + ': ' + (e.roles || 'catalytic residue')
+    const lines = site.evidence.map((e) => e.residue + ' of ' + refLabel(refOf.get(refKey(e)) || e) + ': ' + (e.roles || 'catalytic residue')
       + (e.location ? ' (acts through: ' + e.location + ')' : '') + (e.note ? '. ' + e.note.replace(/\.$/, '') : ''));
     tips.set(names[i], 'Amino acid of each sequence at the position aligned to ' + lines.join('. ') + '.');
   });
-  tips.set(REFERENCE_COLUMN, 'The sequences of this dataset that M-CSA describes; their catalytic residues define the positions below.');
-  const enzyme = new Map(cat.references.map((ref) => [ref.mcsa_id, ref]));
+  tips.set(refColumn, isMcsa(cat)
+    ? 'The sequences of this dataset that M-CSA describes; their catalytic residues define the positions below.'
+    : 'The reference sequences of this dataset (' + sourceLabel(cat) + '); their residues define the positions below.');
+  // the reference entry an evidence line comes from (one UniProt protein can have several M-CSA entries)
+  const refFor = (e) => (e.mcsa_id != null && cat.references.find((r) => r.mcsa_id === e.mcsa_id)) || refOf.get(refKey(e)) || {};
   const sites = new Map(cat.sites.map((site, i) => [names[i], site]));
-  // reference proteins in the order (and so the colours) of the "M-CSA reference" colour strip
-  const proteins = [...new Set(cat.references.map((ref) => ref.uniprot))].sort((a, b) => a.localeCompare(b));
+  // reference proteins in the order (and so the colours) of the reference colour strip
+  const proteins = [...refOf.keys()].sort((a, b) => refLabel(refOf.get(a)).localeCompare(refLabel(refOf.get(b))));
   const refTips = new Set(cat.references.map((ref) => ref.tip));
-  return { columns: [REFERENCE_COLUMN, ...names], tips, sites, enzyme, proteins, refTips };
+  return { columns: [refColumn, ...names], refColumn, tips, sites, refOf, refFor, proteins, refTips, label: sourceLabel(cat) };
 }
 
 function readPayload() {
@@ -119,6 +133,8 @@ function readPayload() {
     info: payload.info || {},
     placement: payload.placement || null,
     bootstrapMapping: payload.bootstrapMapping || null,
+    mite: payload.mite || null,
+    embed: Boolean(payload.embed),
   };
 }
 
@@ -216,6 +232,8 @@ function init() {
   }
 
   const catalytic = addCatalyticColumns(data);
+  // tips with a MITE entry stand out (bold label) when the page was opened for a MITE ID
+  const miteTips = data.mite ? data.mite.entries.map((e) => e.tip) : [];
   if (catalytic) data.sections = { ...(data.sections || {}), catalytic: catalytic.columns };
   const metaById = new Map(data.metadata.map((row) => [String(row.ID), row]));
   const viewer = new TreeViewer(host, root, metaById);
@@ -225,23 +243,29 @@ function init() {
   const known = new Set(cols.all);
   const defaultLabel = pickDefaultLabel(data, cols);
   const fp = store.fingerprint(data.nwk);
-  const storeId = data.datasetId ? data.datasetId + (data.placement ? '/placement' : '') : null;
+  // an embedded tree always opens the same way: no saved view is read or written
+  const storeId = data.datasetId && !data.embed ? data.datasetId + (data.placement ? '/placement' : '') : null;
   let placementInfo = () => [];   // lines for the node menu; filled in on a placement page
   let placementDetails = () => [];  // lines for the exported figure
   const allRows = viewer.srcLeaves.map((leaf) => metaById.get(leaf.name) || null);
   const sections = groupColumns(cols.main, cols.other, data.sections);
   if (catalytic) {
     // positions in sequence order, not by name
-    sections.find((s) => s.id === 'catalytic').columns = catalytic.columns.filter((c) => known.has(c));
+    const catalyticSection = sections.find((s) => s.id === 'catalytic');
+    catalyticSection.columns = catalytic.columns.filter((c) => known.has(c));
+    catalyticSection.title = 'Catalytic site (' + catalytic.label + ')';
     const facts = document.querySelector('.tv-facts');
     const dd = h('dd');
     data.catalytic.references.forEach((ref, i) => {
       if (i) dd.append(', ');
-      dd.append(h('a', { class: 'tv-link', href: ref.url, target: '_blank', rel: 'noopener',
-        title: 'Open M-CSA entry ' + ref.mcsa_id }, (ref.enzyme_name || 'M-CSA entry ' + ref.mcsa_id) + ' \u2013 ' + ref.uniprot));
+      const text = isMcsa(data.catalytic) ? (ref.enzyme_name || 'M-CSA entry ' + ref.mcsa_id) + ' \u2013 ' + ref.uniprot : refLabel(ref);
+      dd.append(ref.url
+        ? h('a', { class: 'tv-link', href: ref.url, target: '_blank', rel: 'noopener',
+          title: ref.mcsa_id != null ? 'Open M-CSA entry ' + ref.mcsa_id : ref.enzyme_name || ref.url }, text)
+        : h('span', { title: ref.enzyme_name || '' }, text));
     });
     // one click from the top of the page: all catalytic positions as colour strips, and the section scrolled into view
-    const positions = catalytic.columns.filter((c) => c !== REFERENCE_COLUMN && known.has(c));
+    const positions = catalytic.columns.filter((c) => c !== catalytic.refColumn && known.has(c));
     dd.append(h('div', { class: 'tv-button-row' }, h('button', {
       type: 'button', class: 'tv-btn', id: 'tv-catalytic-show',
       title: 'Show the amino acid at every catalytic position as colour strips next to the tree',
@@ -381,7 +405,7 @@ function init() {
       const scopeTips = scopeId != null ? new Set(viewer.refTipNames(scopeId)) : null;
       const rows = scopeTips ? [...scopeTips].map((name) => metaById.get(name) || null) : allRows;
       // catalytic positions share one amino-acid colour scheme, so a colour means the same residue in every strip
-      const fixed = catalytic && catalytic.tips.has(column) && column !== REFERENCE_COLUMN ? AMINO_ACID_COLORS : null;
+      const fixed = catalytic && catalytic.tips.has(column) && column !== catalytic.refColumn ? AMINO_ACID_COLORS : null;
       const scale = buildColorScale(column, rows, fixed ? { ...fixed, ...(view.colors[column] || {}) } : view.colors[column]);
       scale.scoped = !!scopeTips;
       scales[column] = scale;
@@ -411,9 +435,9 @@ function init() {
         images: (leaf) => { const found = structureFor(leaf, kind); return found ? found.urls : null; },
       });
     }
-    // while catalytic positions are on the tree, the M-CSA reference proteins stand out (bold label, framed cells)
+    // while catalytic positions are on the tree, the reference proteins stand out (bold label, framed cells)
     const catalyticShown = catalytic && view.strips.some((c) => catalytic.tips.has(c));
-    viewer.setEmphasis(catalyticShown ? catalytic.refTips : null);
+    viewer.setEmphasis([...(catalyticShown ? catalytic.refTips : []), ...miteTips]);
     viewer.setTracks(tracks);
     renderLegend();
     updateAnnotationButtons();
@@ -465,7 +489,9 @@ function init() {
       if ((section.id === 'other' || section.optional) && !section.columns.length) continue;
       const head = h('div', { class: 'tv-section-head' }, h('span', { class: 'tv-section-title' }, section.title));
       if (section.id === 'catalytic') {
-        head.firstChild.append(' ', help('Residues that M-CSA (Mechanism and Catalytic Site Atlas) describes as catalytic in sequences of this dataset, '
+        head.firstChild.append(' ', help((isMcsa(data.catalytic)
+          ? 'Residues that M-CSA (Mechanism and Catalytic Site Atlas) describes as catalytic in sequences of this dataset, '
+          : 'Active-site residues of reference sequences of this dataset, from ' + (data.catalytic.source || catalytic.label) + ', ')
           + 'placed on the alignment. Each field is one alignment position, named by the residues reported there (each in the numbering of its own protein), '
           + 'and shows the amino acid every sequence has at that position. '
           + 'While these are shown on the tree, the reference proteins have a bold label and a dark frame around their cells. '
@@ -496,17 +522,22 @@ function init() {
       }
       if (section.id === 'catalytic' && catalytic.proteins.length > 1) {
         // which reference protein each square under a position stands for
-        box.append(h('div', { class: 'tv-site-key' }, ...catalytic.proteins.map((uniprot, i) => {
-          const ref = data.catalytic.references.find((r) => r.uniprot === uniprot) || {};
-          const own = [...catalytic.sites.values()].filter((site) => site.evidence.some((e) => e.uniprot === uniprot));
-          const only = own.filter((site) => site.evidence.every((e) => e.uniprot === uniprot)).length;
+        box.append(h('div', { class: 'tv-site-key' }, ...catalytic.proteins.map((key, i) => {
+          const ref = catalytic.refOf.get(key) || {};
+          const label = refLabel(ref);
+          const own = [...catalytic.sites.values()].filter((site) => site.evidence.some((e) => refKey(e) === key));
+          const only = own.filter((site) => site.evidence.every((e) => refKey(e) === key)).length;
           return h('div', { class: 'tv-site-key-row' },
             h('span', { class: 'tv-site-dot is-on', style: 'background:' + PALETTE[i] + ';border-color:' + PALETTE[i] }),
-            h('a', { class: 'tv-link', href: ref.url, target: '_blank', rel: 'noopener', title: 'Open M-CSA entry ' + ref.mcsa_id }, uniprot),
-            h('span', { class: 'tv-site-key-name', title: ref.enzyme_name || '' }, ref.enzyme_name || ''),
-            h('span', { class: 'tv-site-key-count', dataset: { tvTip: own.length + ' positions reported for ' + uniprot + ', ' + only + ' of them for no other reference protein' } },
+            ref.url ? h('a', { class: 'tv-link', href: ref.url, target: '_blank', rel: 'noopener',
+              title: ref.mcsa_id != null ? 'Open M-CSA entry ' + ref.mcsa_id : ref.note || ref.url }, label) : h('span', null, label),
+            h('span', { class: 'tv-site-key-name', title: ref.enzyme_name || '' }, ref.uniprot ? ref.enzyme_name || '' : ref.tip),
+            h('span', { class: 'tv-site-key-count', dataset: { tvTip: own.length + ' positions reported for ' + label + ', ' + only + ' of them for no other reference protein' } },
               own.length + (only ? ' (' + only + ' only here)' : '')));
         })));
+      }
+      if (section.id === 'catalytic' && data.catalytic.caveat) {
+        box.append(h('p', { class: 'tv-note tv-site-caveat' }, data.catalytic.caveat));
       }
       if (!section.columns.length) {
         box.append(h('p', { class: 'tv-note tv-section-empty' }, section.placeholder || 'No fields in this dataset.'));
@@ -534,36 +565,51 @@ function init() {
     }
   }
 
-  /** Under a catalytic position: its roles, and per reference protein what M-CSA says, with a link to the entry. */
+  /** Under a catalytic position: its roles, and per reference protein what the source says, with a link to it. */
   function siteDetails(site) {
     const roles = [];
     for (const e of site.evidence) for (const r of (e.roles || '').split(',').map((x) => x.trim())) if (r && !roles.includes(r)) roles.push(r);
     const box = h('details', { class: 'tv-site' },
-      h('summary', { title: 'Show what M-CSA says about this position' },
-        catalytic.proteins.length > 1 && h('span', { class: 'tv-site-refs' }, ...catalytic.proteins.map((uniprot, i) => {
-          const hit = site.evidence.find((e) => e.uniprot === uniprot);
+      h('summary', { title: 'Show what ' + catalytic.label + ' says about this position' },
+        catalytic.proteins.length > 1 && h('span', { class: 'tv-site-refs' }, ...catalytic.proteins.map((key, i) => {
+          const hit = site.evidence.find((e) => refKey(e) === key);
+          const label = refLabel(catalytic.refOf.get(key) || {});
           return h('span', {
             class: 'tv-site-dot' + (hit ? ' is-on' : ''), style: hit ? 'background:' + PALETTE[i] + ';border-color:' + PALETTE[i] : '',
-            dataset: { tvTip: hit ? 'Reported for ' + uniprot + ' (' + hit.residue + ')' : 'Not reported for ' + uniprot },
+            dataset: { tvTip: hit ? 'Reported for ' + label + ' (' + hit.residue + ')' : 'Not reported for ' + label },
           });
         })),
-        h('span', { class: 'tv-site-roles' }, roles.join(', ') || 'catalytic residue')));
+        h('span', { class: 'tv-site-roles' }, (site.site_group ? site.site_group + ': ' : '') + (roles.join(', ') || 'catalytic residue'))));
+    const kinds = data.catalytic.evidence_types || {};
     for (const e of site.evidence) {
-      const ref = catalytic.enzyme.get(e.mcsa_id) || {};
-      const url = ref.url || 'https://www.ebi.ac.uk/thornton-srv/m-csa/entry/' + e.mcsa_id + '/';
+      const ref = catalytic.refFor(e);
+      const mcsa = e.mcsa_id != null;
+      const url = mcsa ? ref.url || 'https://www.ebi.ac.uk/thornton-srv/m-csa/entry/' + e.mcsa_id + '/' : ref.url;
       box.append(h('p', { class: 'tv-site-ref' },
         h('strong', null, e.residue), ' in ',
-        h('a', { class: 'tv-link', href: 'https://www.uniprot.org/uniprotkb/' + e.uniprot, target: '_blank', rel: 'noopener' }, e.uniprot),
-        ref.enzyme_name ? ' (' + ref.enzyme_name + ')' : '', ': ', e.roles || 'catalytic residue',
+        e.uniprot ? h('a', { class: 'tv-link', href: 'https://www.uniprot.org/uniprotkb/' + e.uniprot, target: '_blank', rel: 'noopener' }, e.uniprot)
+          : refLabel(ref) + (ref.tip ? ' (' + ref.tip + ')' : ''),
+        e.uniprot && ref.enzyme_name ? ' (' + ref.enzyme_name + ')' : '', ': ', e.roles || 'catalytic residue',
         e.location ? ' (acts through: ' + e.location + ')' : '', '. ',
         e.note ? e.note.replace(/\.?$/, '. ') : '',
-        h('a', { class: 'tv-link', href: url, target: '_blank', rel: 'noopener' }, 'M-CSA entry ' + e.mcsa_id)));
+        kinds[e.evidence_type] ? 'Evidence: ' + kinds[e.evidence_type] + '. ' : '',
+        url ? h('a', { class: 'tv-link', href: url, target: '_blank', rel: 'noopener' }, mcsa ? 'M-CSA entry ' + e.mcsa_id : 'source') : ''));
+    }
+    // what the dataset has at this position, read from the alignment
+    const name = [...catalytic.sites].find(([, s]) => s === site)[0];
+    const counts = new Map();
+    for (const row of data.metadata) if (row[name] != null) counts.set(row[name], (counts.get(row[name]) || 0) + 1);
+    const total = [...counts.values()].reduce((a, b) => a + b, 0);
+    if (total) {
+      box.append(h('p', { class: 'tv-site-ref tv-site-counts' }, 'In this dataset: ',
+        [...counts].sort((a, b) => b[1] - a[1]).map(([aa, n]) => (aa === 'gap' ? 'gap' : aa) + ' ' + n).join(', '),
+        ' (of ' + total + ' sequences)'));
     }
     return box;
   }
 
   function updateAnnotationButtons() {
-    const radial = view.layout === 'radial';
+    const radial = view.layout !== 'rect';   // text columns are shown in the rectangular layout only
     document.querySelectorAll('[data-tv-text]').forEach((b) => {
       b.setAttribute('aria-pressed', String(view.text.includes(b.dataset.tvText)));
       b.disabled = radial;
@@ -619,7 +665,7 @@ function init() {
       box.append(h('details', { class: 'tv-legend-block', open: true },
         h('summary', null,
           h('span', { class: 'tv-legend-title' }, prettyName(column),
-            view.layout === 'radial' && view.strips.length > 1 ? h('span', { class: 'tv-legend-ring' },
+            view.layout !== 'rect' && view.strips.length > 1 ? h('span', { class: 'tv-legend-ring' },
               ' ring ' + (view.strips.indexOf(column) + 1) + (view.strips.indexOf(column) === 0 ? ' (innermost)'
                 : view.strips.indexOf(column) === view.strips.length - 1 ? ' (outermost)' : '')) : null),
           h('button', {
@@ -921,7 +967,7 @@ function init() {
 
   let shownStructure = null;   // { urls, index, kind, id }
   function updateStructureButtons() {
-    const radial = view.layout === 'radial';
+    const radial = view.layout !== 'rect';
     document.querySelectorAll('[data-tv-structure]').forEach((b) => {
       b.setAttribute('aria-pressed', String(view.images.includes(b.dataset.tvStructure)));
       b.disabled = radial;
@@ -1157,7 +1203,9 @@ function init() {
   const layoutButtons = document.querySelectorAll('[data-tv-layout]');
   function showLayout() {
     layoutButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tvLayout === view.layout)));
-    document.querySelectorAll('[data-tv-rect-only]').forEach((n) => { n.hidden = view.layout === 'radial'; });
+    document.querySelectorAll('[data-tv-rect-only]').forEach((n) => { n.hidden = view.layout !== 'rect'; });
+    // lining up the tips has no meaning when they point every way
+    $('tv-align-row').hidden = view.layout === 'unrooted';
   }
   layoutButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1273,6 +1321,7 @@ function init() {
       support: $('tv-ex-support').checked,
       lengths: $('tv-ex-lengths').checked,
       idFallback: !$('tv-ex-hide-ids').checked,
+      callouts: $('tv-ex-callouts').checked,
       legends: view.strips.filter((c) => scales[c]).map((c) => ({
         title: prettyName(c), items: scales[c].legend, otherCount: scales[c].otherCount, otherColor: OTHER_COLOR,
       })),
@@ -1305,7 +1354,7 @@ function init() {
 
   $('tv-export-open').addEventListener('click', () => {
     closePopover();
-    const radial = view.layout === 'radial';
+    const radial = view.layout !== 'rect';
     const labelSelect = $('tv-ex-labels');
     labelSelect.textContent = '';
     labelSelect.append(h('option', { value: '__none' }, 'None'), h('option', { value: '' }, 'Sequence ID'));
@@ -1324,12 +1373,13 @@ function init() {
     offer('tv-ex-lengths', viewer.hasLengths, !!view.lengths);
     offer('tv-ex-scale', viewer.hasLengths, true);
     $('tv-ex-hide-ids').checked = !!view.hideIds;
+    offer('tv-ex-callouts', viewer.callouts.length > 0, true);
     const infoBox = $('tv-ex-info-text');
     infoBox.textContent = '';
     for (const [name, text] of [...figureDetails(), ['Please cite', CITATION]]) {
       infoBox.append(h('p', null, h('strong', null, name + ': '), text));
     }
-    $('tv-ex-layout').textContent = (radial ? 'Circular' : 'Rectangular') + ' layout, as in the current view';
+    $('tv-ex-layout').textContent = ({ rect: 'Rectangular', radial: 'Circular', unrooted: 'Unrooted' }[view.layout] || 'Rectangular') + ' layout, as in the current view';
     exportDialog.showModal();
     refreshExport();
   });
@@ -1419,6 +1469,7 @@ function init() {
   // ----- placement of a query sequence -----
 
   let startPlacement = null;
+  let startMite = null;
   if (jplace) {
     const fields = jplace.fields || ['edge_num', 'likelihood', 'like_weight_ratio', 'distal_length', 'pendant_length'];
     const at = (name) => fields.indexOf(name);
@@ -1553,6 +1604,71 @@ function init() {
     };
   }
 
+  // ----- MITE entries (/embed/mite/<id>, or ?mite=<id>) -----
+  //
+  // Every tip with a MITE entry gets a dot; the entry the page was opened for is larger,
+  // in another colour, with a pulsing ring, and the view is zoomed to it.
+
+  if (data.mite && data.mite.entries.length && !data.placement) {
+    // the linked entry in PhyloNaP burgundy, the other MITE entries in MITE teal (mite.lisc.univie.ac.at)
+    const MITE_COLOR = '#116789';
+    const FOCUS_COLOR = '#7b1b38';
+    const leafByName = new Map(viewer.srcLeaves.map((leaf) => [leaf.name, leaf]));
+    const byTip = new Map();
+    for (const e of data.mite.entries) {
+      if (!leafByName.has(e.tip)) continue;
+      if (!byTip.has(e.tip)) byTip.set(e.tip, []);
+      byTip.get(e.tip).push(e.mite);
+    }
+    const focus = data.mite.focus;
+    const markers = [...byTip].map(([tip, ids]) => {
+      const isFocus = ids.includes(focus);
+      return {
+        key: 'mite:' + tip, edge: leafByName.get(tip).id, distal: 0,
+        radius: isFocus ? 7 : 5, inset: isFocus ? 10 : 8, color: isFocus ? FOCUS_COLOR : MITE_COLOR, active: isFocus,
+        title: ids.join(', ') + '\n' + tip,
+      };
+    });
+    viewer.on('markerclick', ({ marker, x, y }) => {
+      const at = viewer.locateMarker(marker);
+      if (at) openPopover({ node: at.node, x, y });
+    });
+    // callouts: a card per MITE entry beside the tree (MITE ID; enzyme · tailoring · description),
+    // joined to its tip by a line. On by default; the "MITE annotations" button turns them off and on.
+    const calloutsByTip = new Map();
+    for (const e of data.mite.entries) {
+      if (!leafByName.has(e.tip)) continue;
+      const c = calloutsByTip.get(e.tip) || { ids: [], summary: e.summary || '' };
+      if (!c.ids.includes(e.mite)) c.ids.push(e.mite);
+      calloutsByTip.set(e.tip, c);
+    }
+    const callouts = [...calloutsByTip].map(([tip, c]) => {
+      const isFocus = c.ids.includes(focus);
+      return { key: 'mite:' + tip, tip, title: c.ids.join(', '), subtitle: c.summary, color: isFocus ? FOCUS_COLOR : MITE_COLOR, active: isFocus };
+    });
+    let calloutsOn = true;
+    const calloutButton = $('tv-mite-callouts');
+    const applyCallouts = () => {
+      viewer.setCallouts(calloutsOn ? callouts : []);
+      if (calloutButton) calloutButton.setAttribute('aria-pressed', String(calloutsOn));
+    };
+    if (calloutButton) {
+      calloutButton.hidden = false;
+      calloutButton.addEventListener('click', () => { calloutsOn = !calloutsOn; applyCallouts(); });
+    }
+    viewer.on('calloutclick', ({ callout, x, y }) => {
+      const marker = markers.find((m) => m.key === callout.key);
+      const at = marker && viewer.locateMarker(marker);
+      if (at) openPopover({ node: at.node, x, y });
+    });
+    startMite = () => {
+      viewer.setMarkers(markers);
+      applyCallouts();
+      // open on the whole tree: the dots and callout cards show where every MITE entry sits
+      viewer.fit(true);
+    };
+  }
+
   // ----- start -----
 
   $('tv-count').textContent = viewer.srcLeaves.length.toLocaleString() + ' sequences';
@@ -1560,8 +1676,10 @@ function init() {
 
   const saved = store.loadLocal(storeId, fp);
   if (saved) view = Object.assign(store.defaultView(), saved);
+  if (data.embed) view.hideIds = true;   // embed: tips without a label stay blank, no sequence IDs
   applyView();
   if (startPlacement) startPlacement();
+  if (startMite) startMite();
 
   const hash = location.hash.match(/^#v=(.+)$/);
   if (hash) {

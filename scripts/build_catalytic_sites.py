@@ -4,14 +4,26 @@
 For every sequence of a dataset whose UniProt ID is described in M-CSA
 (Mechanism and Catalytic Site Atlas, https://www.ebi.ac.uk/thornton-srv/m-csa/),
 the curated catalytic residues are placed on the dataset alignment. The result is
-written next to the dataset files as <dataset_id>_catalytic.json and holds, for each
-catalytic position, the amino acid every sequence of the dataset has there.
+written next to the dataset files as <dataset_id>_catalytic.json. The file is small:
+it holds only the reference proteins, and for every catalytic position its M-CSA
+description, the residue number in the full reference sequence (stable, so positions
+can be placed again on a recomputed alignment) and the column in the current trimmed
+alignment. The web app reads the amino acid of every other sequence at that column
+from the alignment file itself.
 
 Usage:
     python scripts/build_catalytic_sites.py --db-dir /path/to/PhyloNaP_database PT038484 [more ids]
+    python scripts/build_catalytic_sites.py --db-dir /path/to/PhyloNaP_database --all
+    python scripts/build_catalytic_sites.py --db-dir /path/to/PhyloNaP_database --from T000011 T000012
 
-Only the Python standard library is needed. The M-CSA API is asked for the UniProt
-IDs of the given datasets only.
+--from places the sites of another dataset's catalytic-site file (any source) on the
+given datasets, using the residue numbers in the full reference sequences. Use it when
+the reference proteins are in another dataset too, or after an alignment was recomputed
+(give the same dataset as source and target).
+
+Only the Python standard library is needed. All M-CSA residues and entries are
+downloaded once per run and matched to the datasets locally. A catalytic-site file
+from another source (anything but "source": "M-CSA") is never overwritten.
 """
 
 import argparse
@@ -31,7 +43,6 @@ THREE_TO_ONE = {
     'His': 'H', 'Ile': 'I', 'Leu': 'L', 'Lys': 'K', 'Met': 'M', 'Phe': 'F', 'Pro': 'P', 'Ser': 'S',
     'Thr': 'T', 'Trp': 'W', 'Tyr': 'Y', 'Val': 'V', 'Sec': 'U', 'Pyl': 'O',
 }
-ONE_TO_THREE = {v: k for k, v in THREE_TO_ONE.items()}
 EMPTY = {'', 'nan', 'none', '-'}
 
 
@@ -48,8 +59,8 @@ def read_fasta(path):
     return {k: ''.join(v) for k, v in seqs.items()}
 
 
-def api_get(view, uniprot_ids):
-    query = urllib.parse.urlencode({'format': 'json', 'entries.proteins.sequences.uniprot_ids': ','.join(uniprot_ids)})
+def api_get(view):
+    query = urllib.parse.urlencode({'format': 'json'})
     request = urllib.request.Request(API + view + '/?' + query, headers={'User-Agent': 'phylonap-build'})
     with urllib.request.urlopen(request, timeout=120) as response:
         data = json.load(response)
@@ -77,7 +88,28 @@ def position_to_column(full, row):
     return mapping
 
 
-def build(dataset, db_dir):
+class Mcsa:
+    """All M-CSA residues (by UniProt ID) and entries (by M-CSA ID), downloaded once."""
+
+    def __init__(self):
+        self.residues = {}
+        for residue in api_get('residues'):
+            for uniprot in {seq.get('uniprot_id') for seq in residue.get('residue_sequences') or []}:
+                if uniprot:
+                    self.residues.setdefault(uniprot, []).append(residue)
+        self.entries = {e['mcsa_id']: e for e in api_get('entries')}
+
+    def residues_for(self, uniprot_ids):
+        seen, out = set(), []
+        for uniprot in uniprot_ids:
+            for residue in self.residues.get(uniprot, []):
+                if id(residue) not in seen:
+                    seen.add(id(residue))
+                    out.append(residue)
+        return out
+
+
+def build(dataset, db_dir, mcsa):
     """Returns the catalytic-site record of one dataset, or None when M-CSA has nothing for it."""
     folder = os.path.join(db_dir, os.path.dirname(dataset['alignment']))
     with open(os.path.join(db_dir, dataset['metadata']), newline='') as handle:
@@ -90,7 +122,7 @@ def build(dataset, db_dir):
     if not tip_of:
         return None
 
-    residues = api_get('residues', sorted(tip_of))
+    residues = mcsa.residues_for(sorted(tip_of))
     if not residues:
         return None
     alignment = read_fasta(os.path.join(db_dir, dataset['alignment']))
@@ -105,7 +137,8 @@ def build(dataset, db_dir):
                 continue
             name = '%s%d' % (seq['code'], seq['resid'])
             item = {
-                'uniprot': uniprot, 'tip': tip, 'residue': name, 'mcsa_id': residue['mcsa_id'],
+                'uniprot': uniprot, 'tip': tip, 'residue': name, 'code': seq['code'], 'resid': seq['resid'],
+                'mcsa_id': residue['mcsa_id'],
                 'roles': residue.get('roles_summary') or '', 'note': residue.get('main_annotation') or '',
                 'location': residue.get('function_location_abv') or '',
             }
@@ -120,7 +153,7 @@ def build(dataset, db_dir):
             if column is None:
                 skipped.append(dict(item, reason='this position was trimmed from the alignment'))
                 continue
-            placed.append(dict(item, column=column, code=seq['code']))
+            placed.append(dict(item, column=column))
     if not placed:
         return None
 
@@ -147,20 +180,14 @@ def build(dataset, db_dir):
             name += ' (%s)' % evidence[0]['uniprot']
         used.add(name)
         sites.append({
-            'name': name, 'column': column,
+            'name': name,
+            'column': column + 1,  # 1-based column of the alignment file named in the record
             'catalytic': sorted({e['code'] for e in evidence}),
-            'evidence': [{k: e[k] for k in ('uniprot', 'tip', 'residue', 'mcsa_id', 'roles', 'note', 'location')} for e in evidence],
+            # resid: residue number in the full reference sequence (UniProt numbering)
+            'evidence': [{k: e[k] for k in ('uniprot', 'tip', 'residue', 'resid', 'mcsa_id', 'roles', 'note', 'location')} for e in evidence],
         })
 
-    values = {}
-    for tip, row in alignment.items():
-        cells = []
-        for site in sites:
-            letter = row[site['column']].upper()
-            cells.append('gap' if letter in '-.' else ONE_TO_THREE.get(letter, letter))
-        values[tip] = cells
-
-    entries = {e['mcsa_id']: e for e in api_get('entries', order)}
+    entries = mcsa.entries
     references = []
     for uniprot in order:
         ids = sorted({item['mcsa_id'] for item in placed if item['uniprot'] == uniprot})
@@ -174,35 +201,130 @@ def build(dataset, db_dir):
     return {
         'source': 'M-CSA', 'source_url': 'https://www.ebi.ac.uk/thornton-srv/m-csa/',
         'retrieved': datetime.date.today().isoformat(),
+        'alignment': os.path.basename(dataset['alignment']),
         'references': references,
         'sites': sites,
-        'not_placed': skipped,
-        'values': values,
+        'not_placed': [{k: e[k] for k in ('uniprot', 'tip', 'residue', 'resid', 'mcsa_id', 'reason')} for e in skipped],
     }
+
+
+def transfer(source, source_id, dataset, db_dir):
+    """Places the sites of a catalytic-site record on another dataset (or a recomputed alignment).
+
+    Every evidence residue is looked up by its number in the full sequence of its reference
+    tip, which must be in the target dataset with the same residue there. Residues of one
+    position that land on different columns of the new alignment become separate positions.
+    """
+    alignment = read_fasta(os.path.join(db_dir, dataset['alignment']))
+    full = read_fasta(os.path.join(db_dir, dataset['sequences']))
+    maps, by_column, skipped = {}, {}, []
+    for site in source['sites']:
+        extra = {k: v for k, v in site.items() if k not in ('name', 'column', 'catalytic', 'evidence')}
+        for e in site['evidence']:
+            tip, letter = e['tip'], THREE_TO_ONE.get(e['residue'][:3])
+            if tip not in alignment or tip not in full:
+                skipped.append(dict(e, reason='the reference sequence is not in this dataset'))
+                continue
+            sequence = full[tip]
+            if e['resid'] > len(sequence) or (letter and sequence[e['resid'] - 1].upper() != letter):
+                skipped.append(dict(e, reason='the stored sequence has a different residue at this position'))
+                continue
+            if tip not in maps:
+                maps[tip] = position_to_column(sequence, alignment[tip])
+            column = maps[tip].get(e['resid'])
+            if column is None:
+                skipped.append(dict(e, reason='this position was trimmed from the alignment'))
+                continue
+            slot = by_column.setdefault(column, {'extra': extra, 'evidence': []})
+            slot['evidence'].append(e)
+    sites, used = [], set()
+    for column in sorted(by_column):
+        evidence = by_column[column]['evidence']
+        name = '/'.join(dict.fromkeys(e['residue'] for e in evidence))
+        if name in used:
+            name += ' (%s)' % evidence[0]['tip']
+        used.add(name)
+        sites.append(dict({'name': name, 'column': column + 1, 'catalytic': sorted({e['residue'][:3] for e in evidence})},
+                          **by_column[column]['extra'], evidence=evidence))
+    placed_tips = {e['tip'] for site in sites for e in site['evidence']}
+    record = {k: v for k, v in source.items() if k not in ('sites', 'not_placed', 'alignment', 'references')}
+    record.update({
+        'alignment': os.path.basename(dataset['alignment']),
+        'placed_from': source_id if source_id != dataset['dataset_id'] else source.get('placed_from', source_id),
+        'references': [r for r in source['references'] if r['tip'] in placed_tips],
+        'sites': sites,
+        'not_placed': [{k: e.get(k) for k in ('uniprot', 'tip', 'residue', 'resid', 'mcsa_id', 'reason')} for e in skipped],
+    })
+    return record
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--db-dir', required=True, help='the PhyloNaP_database folder (holds phylonap.db)')
-    parser.add_argument('datasets', nargs='+', help='dataset IDs, e.g. PT038484')
+    parser.add_argument('--all', action='store_true', help='every dataset of the database')
+    parser.add_argument('--from', dest='source', metavar='DATASET_ID',
+                        help="place the sites of this dataset's catalytic-site file instead of asking M-CSA")
+    parser.add_argument('datasets', nargs='*', help='dataset IDs, e.g. PT038484')
     args = parser.parse_args()
+    if not args.all and not args.datasets:
+        parser.error('give dataset IDs or --all')
 
     connection = sqlite3.connect(os.path.join(args.db_dir, 'phylonap.db'))
     connection.row_factory = sqlite3.Row
-    for dataset_id in args.datasets:
+    ids = [r[0] for r in connection.execute('select dataset_id from datasets order by dataset_id')] if args.all else args.datasets
+    if args.source:
+        source_row = connection.execute('select * from datasets where dataset_id = ?', (args.source,)).fetchone()
+        if not source_row:
+            parser.error(args.source + ' is not in the database')
+        with open(os.path.join(args.db_dir, os.path.dirname(source_row['metadata']), args.source + '_catalytic.json')) as handle:
+            source = json.load(handle)
+        for dataset_id in ids:
+            dataset = connection.execute('select * from datasets where dataset_id = ?', (dataset_id,)).fetchone()
+            target = os.path.join(args.db_dir, os.path.dirname(dataset['metadata']), dataset_id + '_catalytic.json')
+            if dataset_id != args.source and os.path.exists(target):
+                with open(target) as handle:
+                    if json.load(handle).get('placed_from') != args.source:
+                        print(dataset_id + ': already has its own catalytic-site file; not replaced')
+                        continue
+            record = transfer(source, args.source, dataset, args.db_dir)
+            with open(target, 'w') as handle:
+                json.dump(record, handle, indent=1, ensure_ascii=False)
+            print('%s: %d positions placed from %s (%d residues not placed) -> %s' % (
+                dataset_id, len(record['sites']), args.source, len(record['not_placed']), target))
+        return
+    print('downloading M-CSA residues and entries ...', file=sys.stderr)
+    mcsa = Mcsa()
+    written = 0
+    for dataset_id in ids:
         dataset = connection.execute('select * from datasets where dataset_id = ?', (dataset_id,)).fetchone()
         if not dataset:
             print(dataset_id + ': not in the database', file=sys.stderr)
             continue
-        record = build(dataset, args.db_dir)
-        if not record:
-            print(dataset_id + ': no M-CSA protein in this dataset')
+        if not dataset['alignment'] or not dataset['sequences'] or not dataset['metadata']:
+            if not args.all:
+                print(dataset_id + ': no alignment, sequences or metadata file in the database')
             continue
-        target = os.path.join(args.db_dir, os.path.dirname(dataset['alignment']), dataset_id + '_catalytic.json')
+        target = os.path.join(args.db_dir, os.path.dirname(dataset['metadata']), dataset_id + '_catalytic.json')
+        if os.path.exists(target):
+            with open(target) as handle:
+                if json.load(handle).get('source') != 'M-CSA':
+                    print(dataset_id + ': keeps its catalytic sites from another source')
+                    continue
+        try:
+            record = build(dataset, args.db_dir, mcsa)
+        except (OSError, KeyError, ValueError) as error:
+            print('%s: skipped (%s)' % (dataset_id, error), file=sys.stderr)
+            continue
+        if not record:
+            if not args.all:
+                print(dataset_id + ': no M-CSA protein in this dataset')
+            continue
+        written += 1
         with open(target, 'w') as handle:
             json.dump(record, handle, separators=(',', ':'))
         print('%s: %d positions from %d reference proteins (%d residues not placed) -> %s' % (
             dataset_id, len(record['sites']), len({r['uniprot'] for r in record['references']}), len(record['not_placed']), target))
+    print('%d catalytic-site files written' % written, file=sys.stderr)
 
 
 if __name__ == '__main__':

@@ -22,6 +22,9 @@ const IMAGE_COL_W = 124;               // image column width in px
 const IMAGE_MAX = 112;                 // largest thumbnail size in px
 const IMAGE_ROW = 56;                  // row height used when thumbnails are shown
 const ITALIC_COLUMNS = new Set(['species', 'genus', 'organism']);
+// the embed's 'Tip label' mixes MITE IDs with species names: only the species are italic
+const MIXED_LABEL_COLUMNS = new Set(['tip label']);
+const isItalicLabel = (column, text) => ITALIC_COLUMNS.has(column) || (MIXED_LABEL_COLUMNS.has(column) && !/^MITE\d/.test(text));
 
 function el(name, attrs) {
   const node = document.createElementNS(SVG_NS, name);
@@ -38,6 +41,60 @@ function niceLength(target) {
 
 function shorten(text, max) {
   return text.length > max ? text.slice(0, max - 1) + '…' : text;
+}
+
+// ---------- callouts ----------
+// A few annotated tips (e.g. MITE entries) get a card with large text in a column beside the tree,
+// joined to the tip by a line. Shared by the screen (viewer) and the exported figure (export.js).
+
+export const CALLOUT = {
+  titlePx: 14, subPx: 12, pad: 8, maxW: 280, gap: 6, minFrame: 480,
+  font: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+};
+const calloutCtx = document.createElement('canvas').getContext('2d');
+
+/** Width, height and fitted text of a callout card at the given text size (px), no wider than maxW. */
+export function calloutCard(callout, titlePx, subPx, maxW, font) {
+  const pad = titlePx * (CALLOUT.pad / CALLOUT.titlePx);
+  const measure = (text, px, weight) => { calloutCtx.font = `${weight || ''} ${px}px ${font}`; return calloutCtx.measureText(text).width; };
+  const fitText = (text, px, weight) => {
+    if (!text || measure(text, px, weight) <= maxW - 2 * pad) return text || '';
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (measure(text.slice(0, mid) + '…', px, weight) <= maxW - 2 * pad) lo = mid; else hi = mid - 1; }
+    return text.slice(0, lo).trimEnd() + '…';
+  };
+  const title = fitText(callout.title, titlePx, 'bold');
+  const sub = fitText(callout.subtitle, subPx);
+  const w = Math.min(maxW, Math.max(measure(title, titlePx, 'bold'), sub ? measure(sub, subPx) : 0) + 2 * pad);
+  const h = pad * 1.4 + titlePx * 1.15 + (sub ? subPx * 1.35 : 0);
+  return { title, sub, w, h, pad };
+}
+
+/**
+ * Vertical positions for cards in one column: each as close to its anchor as it can be without
+ * overlapping the others, kept between top and bottom when they fit. items: [{ y (anchor), h }];
+ * returns the top of each card, in the same order.
+ */
+export function stackCallouts(items, top, bottom, gap) {
+  const order = items.map((it, i) => i).sort((a, b) => items[a].y - items[b].y);
+  const tops = new Array(items.length);
+  let next = top;
+  for (const i of order) { tops[i] = Math.max(items[i].y - items[i].h / 2, next); next = tops[i] + items[i].h + gap; }
+  // pushed past the bottom: move the last ones back up, as far as the top allows
+  let limit = bottom;
+  for (let k = order.length - 1; k >= 0; k--) {
+    const i = order[k];
+    if (tops[i] + items[i].h > limit) tops[i] = Math.max(top, limit - items[i].h);
+    limit = tops[i] - gap;
+  }
+  return tops;
+}
+
+/** A smooth line from a tip (ax, ay) to the side of its card (cx, cy). */
+export function calloutPath(ax, ay, cx, cy) {
+  const mx = (ax + cx) / 2;
+  return `M${ax.toFixed(1)},${ay.toFixed(1)}C${mx.toFixed(1)},${ay.toFixed(1)} ${mx.toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${cy.toFixed(1)}`;
 }
 
 export class TreeViewer {
@@ -71,6 +128,7 @@ export class TreeViewer {
     this.structure = { reroot: null, hidden: new Set(), collapsed: new Set() };
     this.selection = null;
     this.markers = [];             // dots on branches (query placements)
+    this.callouts = [];            // annotation cards beside the tree: [{ key, tip, title, subtitle, color, active }]
     this.listeners = {};
     this._indexSource();
     this._buildDom();
@@ -362,6 +420,113 @@ export class TreeViewer {
     this._applyCladeStyles();
   }
 
+  // ---------- callouts ----------
+
+  /** @param {{key, tip: string, title: string, subtitle: string, color: string, active: boolean}[]} callouts */
+  setCallouts(callouts) {
+    this.callouts = callouts || [];
+    this._calloutCards = null;
+    if (this.width === undefined) return;
+    if (this.state.autoFit) this.fit(this._fitWasWhole);
+    else this.render();
+  }
+
+  /** Callouts are drawn when there are some and the view is wide enough for a column of cards. */
+  calloutsShown() {
+    return this.callouts.length > 0 && this.width >= CALLOUT.minFrame;
+  }
+
+  _cards() {
+    if (!this._calloutCards) {
+      this._calloutCards = this.callouts.map((c) => calloutCard(c, CALLOUT.titlePx, CALLOUT.subPx,
+        Math.min(CALLOUT.maxW, Math.max(160, (this.width || 800) * 0.32)), CALLOUT.font));
+    }
+    return this._calloutCards;
+  }
+
+  /** Width kept free for one column of callout cards. */
+  _calloutRoom() {
+    if (!this.calloutsShown()) return 0;
+    return Math.max(...this._cards().map((c) => c.w)) + 34;
+  }
+
+  /** Where a callout's line starts: the end of the tip's label if it is drawn, else the tip itself. */
+  _calloutAnchor(callout, centre) {
+    if (!this._srcByName) this._srcByName = new Map(this.srcLeaves.map((l) => [l.name, l]));
+    const src = this._srcByName.get(callout.tip);
+    if (!src) return null;
+    const point = this._markerPoint({ edge: src.id, distal: 0 });
+    if (!point) return null;
+    const svgRect = this.svg.getBoundingClientRect();
+    let label = null;
+    d3.select(this.gLabels).selectAll('text').each(function (d) {
+      if (!label && d && d.leaf && d.leaf.tips.includes(callout.tip) && this.textContent) label = this;
+    });
+    const right = this.state.layout === 'rect' || point.x >= centre;
+    if (label) {
+      const r = label.getBoundingClientRect();
+      return { x: (right ? r.right + 3 : r.left - 3) - svgRect.left, y: (r.top + r.bottom) / 2 - svgRect.top, right, tip: point };
+    }
+    return { x: point.x + (right ? 6 : -6), y: point.y, right, tip: point };
+  }
+
+  _drawCallouts() {
+    const g = d3.select(this.gCallouts);
+    if (!this.calloutsShown()) { g.selectAll('*').remove(); return; }
+    const W = this.width;
+    const H = this.height;
+    const st = this.state;
+    const centre = this._uniform() ? st.cx : W / 2;
+    const cards = this._cards();
+    const top = this.state.layout === 'rect' ? this._top() : 8;
+    const columns = { left: [], right: [] };
+    this.callouts.forEach((callout, i) => {
+      const a = this._calloutAnchor(callout, centre);
+      // only tips in view get a card; zoom out to see them all
+      if (!a || a.tip.x < -4 || a.tip.x > W + 4 || a.tip.y < top - 4 || a.tip.y > H + 4) return;
+      columns[a.right ? 'right' : 'left'].push({ callout, card: cards[i], anchor: a, y: a.y, h: cards[i].h });
+    });
+    const colW = Math.max(...cards.map((c) => c.w));
+    const placed = [];
+    for (const side of ['left', 'right']) {
+      const items = columns[side];
+      if (!items.length) continue;
+      const tops = stackCallouts(items, top + 4, H - 8, CALLOUT.gap);
+      items.forEach((it, k) => {
+        const x = side === 'right' ? W - 12 - colW : 12;
+        placed.push({ ...it, x, y: tops[k], side });
+      });
+    }
+    placed.sort((a, b) => (a.callout.active ? 1 : 0) - (b.callout.active ? 1 : 0));  // the chosen one on top
+    g.selectAll('path.tv-callout-line')
+      .data(placed, (d) => d.callout.key)
+      .join('path')
+      .attr('class', (d) => 'tv-callout-line' + (d.callout.active ? ' is-active' : ''))
+      .attr('stroke', (d) => d.callout.color)
+      .attr('d', (d) => calloutPath(d.anchor.x, d.anchor.y, d.side === 'right' ? d.x : d.x + d.card.w, d.y + d.card.h / 2));
+    const cardsSel = g.selectAll('g.tv-callout')
+      .data(placed, (d) => d.callout.key)
+      .join((enter) => {
+        const c = enter.append('g');
+        c.append('rect');
+        c.append('text').attr('class', 'tv-callout-title');
+        c.append('text').attr('class', 'tv-callout-sub');
+        return c;
+      })
+      .attr('class', (d) => 'tv-callout' + (d.callout.active ? ' is-active' : ''))
+      .attr('transform', (d) => `translate(${d.x},${d.y})`);
+    cardsSel.select('rect')
+      .attr('width', (d) => d.card.w).attr('height', (d) => d.card.h).attr('rx', 6)
+      .attr('stroke', (d) => d.callout.color);
+    cardsSel.select('.tv-callout-title')
+      .attr('x', (d) => d.card.pad).attr('y', (d) => d.card.pad * 0.7 + CALLOUT.titlePx)
+      .text((d) => d.card.title);
+    cardsSel.select('.tv-callout-sub')
+      .attr('x', (d) => d.card.pad).attr('y', (d) => d.card.pad * 0.7 + CALLOUT.titlePx * 1.15 + CALLOUT.subPx * 1.1)
+      .text((d) => d.card.sub);
+    cardsSel.order();
+  }
+
   // ---------- markers on branches ----------
 
   /**
@@ -397,12 +562,21 @@ export class TreeViewer {
     const at = this.locateMarker(marker);
     if (!at) return null;
     const st = this.state;
+    // marker.inset: pixels to move back from the tip towards the root, so a dot on a tip leaves its label readable
+    const inset = marker.inset || 0;
+    if (st.layout === 'unrooted') {
+      const [x, y] = this._uPoint(at.node, at.dist);
+      const [px, py] = inset ? this._uPoint(at.node, 0) : [x, y];
+      const len = Math.hypot(x - px, y - py) * st.k;
+      const f = len > 0 ? Math.min(inset / len, 1) : 0;
+      return { x: st.cx + (x - (x - px) * f) * st.k, y: st.cy + (y - (y - py) * f) * st.k };
+    }
     if (st.layout === 'radial') {
-      const r = (at.dist / this.maxDist) * RADIAL_R * st.k;
+      const r = Math.max(0, (at.dist / this.maxDist) * RADIAL_R * st.k - inset);
       const theta = this._theta(at.node);
       return { x: st.cx + r * Math.cos(theta), y: st.cy + r * Math.sin(theta) };
     }
-    return { x: at.dist * st.sx + st.tx, y: at.node.y * st.sy + st.ty };
+    return { x: at.dist * st.sx + st.tx - inset, y: at.node.y * st.sy + st.ty };
   }
 
   _drawMarkers() {
@@ -440,7 +614,7 @@ export class TreeViewer {
     const st = this.state;
     const dx = this.width * 0.45 - point.x;
     const dy = this.height / 2 - point.y;
-    if (st.layout === 'radial') { st.cx += dx; st.cy += dy; }
+    if (this._uniform()) { st.cx += dx; st.cy += dy; }
     else {
       st.ty += dy;
       if (point.x < 40 || point.x > this.width * 0.8) st.tx += dx;
@@ -492,6 +666,82 @@ export class TreeViewer {
     return (leaf.tipDist / this.maxDist) * RADIAL_R;
   }
 
+  /** Circular and unrooted views zoom both axes together (state k, cx, cy); the rectangular one does not. */
+  _uniform() {
+    return this.state.layout !== 'rect';
+  }
+
+  // ---------- unrooted layout ----------
+  //
+  // Equal-angle layout (Felsenstein, Inferring Phylogenies, ch. 34): starting at the root,
+  // every clade gets a fan proportional to its number of tips and each branch points to
+  // the middle of its fan, drawn at its length. The root is not shown as such: a tree drawn
+  // this way looks the same wherever it is rooted (only the fans change a little).
+  // Positions are in drawing units, centred on 0,0 and fitting a box of +-RADIAL_R.
+
+  _unrootedLayout() {
+    if (this._uFor === this.nodes) return;
+    this._uFor = this.nodes;
+    const root = this.displayRoot;
+    // a fan's width follows the number of tips; a collapsed clade counts for more than one, so its triangle shows
+    for (let i = this.nodes.length - 1; i >= 0; i--) {
+      const n = this.nodes[i];
+      n.uw = n.children.length ? n.children.reduce((sum, c) => sum + c.uw, 0)
+        : n.collapsed ? Math.min(Math.sqrt(n.tipCount), 12) : 1;
+    }
+    root.ux = 0; root.uy = 0; root.ua0 = 0; root.ua1 = Math.PI * 2; root.uang = 0;
+    for (const n of this.nodes) {          // preorder: parents come first
+      if (!n.children.length) continue;
+      let a = n.ua0;
+      for (const c of n.children) {
+        const w = (c.uw / n.uw) * (n.ua1 - n.ua0);
+        c.ua0 = a; c.ua1 = a + w; a += w;
+        c.uang = (c.ua0 + c.ua1) / 2;
+        const len = c.dist - n.dist;
+        c.ux = n.ux + len * Math.cos(c.uang);
+        c.uy = n.uy + len * Math.sin(c.uang);
+      }
+    }
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    const grow = (x, y) => { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; };
+    for (const n of this.nodes) {
+      // where the tip ends: a collapsed clade reaches out by its depth
+      const depth = n.children.length ? 0 : n.depth || 0;
+      n.vx = n.ux + depth * Math.cos(n.uang);
+      n.vy = n.uy + depth * Math.sin(n.uang);
+      grow(n.ux, n.uy); grow(n.vx, n.vy);
+    }
+    const scale = RADIAL_R / (Math.max(x1 - x0, y1 - y0, 1e-9) / 2);
+    const mx = (x0 + x1) / 2;
+    const my = (y0 + y1) / 2;
+    for (const n of this.nodes) {
+      n.px = (n.ux - mx) * scale; n.py = (n.uy - my) * scale;
+      n.qx = (n.vx - mx) * scale; n.qy = (n.vy - my) * scale;
+    }
+    this._uScale = scale;                            // drawing units per branch-length unit
+    this._uBox = { w: (x1 - x0) * scale, h: (y1 - y0) * scale };
+  }
+
+  /** A point at a branch-length distance along the branch above node n, in drawing units (unrooted layout). */
+  _uPoint(n, dist) {
+    const p = n.parent;
+    if (!p) return [n.px, n.py];
+    const t = n.dist > p.dist ? Math.min(Math.max((dist - p.dist) / (n.dist - p.dist), 0), 1) : 1;
+    return [p.px + t * (n.px - p.px), p.py + t * (n.py - p.py)];
+  }
+
+  /** Tips whose end is on screen (unrooted layout), with their screen position. */
+  _uVisibleTips(pad) {
+    const st = this.state;
+    const out = [];
+    for (const leaf of this.leaves) {
+      const x = st.cx + leaf.qx * st.k;
+      const y = st.cy + leaf.qy * st.k;
+      if (x > -pad && x < this.width + pad && y > -pad && y < this.height + pad) out.push({ leaf, x, y });
+    }
+    return out;
+  }
+
   // ---------- DOM ----------
 
   _buildDom() {
@@ -511,7 +761,8 @@ export class TreeViewer {
     this.gLabels = el('g', { class: 'tv-labels' });
     this.gCols = el('g', { class: 'tv-cols' });
     this.gHeaders = el('g', { class: 'tv-headers' });
-    this.svg.append(this.gScene, this.gStrips, this.gSupport, this.gLengths, this.gLabels, this.gCols, this.gHeaders, this.gMarkers);
+    this.gCallouts = el('g', { class: 'tv-callouts' });
+    this.svg.append(this.gScene, this.gStrips, this.gSupport, this.gLengths, this.gLabels, this.gCols, this.gHeaders, this.gMarkers, this.gCallouts);
     this.host.append(this.svg);
 
     this.scaleBar = document.createElement('div');
@@ -567,12 +818,22 @@ export class TreeViewer {
   /** Rewrite branch geometry. Needed only when the layout or alignment changes. */
   _updatePaths() {
     const radial = this.state.layout === 'radial';
+    const unrooted = this.state.layout === 'unrooted';
+    if (unrooted) this._unrootedLayout();
     const aligned = this._aligned();
     let leaders = '';
     for (const n of this.nodes) {
       if (!n.parent) continue;
       let d;
-      if (radial) {
+      if (unrooted) {
+        d = `M${n.parent.px},${n.parent.py}L${n.px},${n.py}`;
+        if (n.tri) {
+          const half = Math.min((n.ua1 - n.ua0) / 2, 0.35);
+          const reach = Math.hypot(n.qx - n.px, n.qy - n.py);
+          const end = (a) => `${n.px + reach * Math.cos(a)},${n.py + reach * Math.sin(a)}`;
+          n.tri.setAttribute('d', `M${n.px},${n.py}L${end(n.uang - half)}L${end(n.uang + half)}Z`);
+        }
+      } else if (radial) {
         const tp = this._theta(n.parent);
         const tc = this._theta(n);
         const rp = this._radius(n.parent);
@@ -678,6 +939,10 @@ export class TreeViewer {
     const radial = this.state.layout === 'radial';
     for (const track of this.stripTracks || []) {
       const g = el('g', { class: 'tv-strip' });
+      if (this.state.layout === 'unrooted') {       // tips point every way, so cells are drawn per frame (_drawUnrootedStrips)
+        this.gStrips.append(g);
+        continue;
+      }
       let start = 0;
       while (start < this.leaves.length) {
         const color = track.color(this.leaves[start]);
@@ -767,6 +1032,14 @@ export class TreeViewer {
 
   _shadeShape(n) {
     const startDist = n.parent ? (n.parent.dist + n.dist) / 2 : 0;
+    if (this.state.layout === 'unrooted') {
+      // the area around the clade: its tips, its node and the middle of the branch above it
+      const pts = [[n.px, n.py], this._uPoint(n, startDist)];
+      for (let i = n.y0; i <= n.y1; i++) pts.push([this.leaves[i].qx, this.leaves[i].qy]);
+      const hull = d3.polygonHull(pts);
+      if (!hull) return el('circle', { cx: n.qx, cy: n.qy, r: RADIAL_R * 0.015 });
+      return el('path', { d: 'M' + hull.map((q) => q.join(',')).join('L') + 'Z' });
+    }
     if (this.state.layout === 'radial') {
       const r0 = (startDist / this.maxDist) * RADIAL_R;
       const a0 = this._angle(n.y0 - 0.5);
@@ -805,7 +1078,7 @@ export class TreeViewer {
     this._updatePaths();
     this._buildStrips();
     this._buildShades();
-    this.fit(layout === 'radial');
+    this.fit(layout !== 'rect');
   }
 
   setLabelBy(column) {
@@ -839,7 +1112,7 @@ export class TreeViewer {
   }
 
   _top() {
-    return this.tracks.length && this.state.layout !== 'radial' ? 92 : 44;
+    return this.tracks.length && !this._uniform() ? 92 : 44;
   }
 
   /**
@@ -854,9 +1127,20 @@ export class TreeViewer {
     const labelW = this._labelW;
     const stripsW = this._stripsWidth();
     this._fitWasWhole = !!whole;
-    if (st.layout === 'radial') {
+    if (st.layout === 'unrooted') {
+      this._unrootedLayout();
+      const box = this._uBox;
+      // room for strips, and for labels when there are few enough tips to read them
+      let pad = 24 + (this.stripTracks.length ? 8 + this._stripsWidth() : 0);
+      if (this.leaves.length <= this._uLabelLimit()) pad += labelW + 8;
+      const kx = Math.max(W - 2 * pad - 2 * this._calloutRoom(), 80) / Math.max(box.w, 1);
+      const ky = Math.max(H - 2 * pad, 80) / Math.max(box.h, 1);
+      st.k = Math.min(kx, ky);
+      st.cx = W / 2;
+      st.cy = H / 2;
+    } else if (st.layout === 'radial') {
       const arcAtFit = (r) => (RADIAL_SPAN * r) / this.leaves.length;
-      let radius = Math.min(W, H) / 2 - 24 - stripsW;
+      let radius = Math.min(W - 2 * this._calloutRoom(), H) / 2 - 24 - stripsW;
       // leave room for labels only if they would actually be readable at this size
       if (arcAtFit(radius - labelW) >= MIN_LABEL_PX) radius -= labelW + 8;
       st.k = Math.max(radius, 40) / RADIAL_R;
@@ -875,7 +1159,7 @@ export class TreeViewer {
       const textW = labelsVisible ? this._colsWidth() : 0;
       const room = (labelsVisible ? labelW + 14 : 8) + stripsW + textW;
       // the tree keeps at least a third of the width; extra columns can be reached by panning
-      st.sx = Math.max(W - 28 - room, W * 0.34) / this.maxDist;
+      st.sx = Math.max(W - 28 - room - this._calloutRoom(), W * 0.34) / this.maxDist;
       st.tx = 20;
       const treeH = (n - 1) * st.sy;
       st.ty = treeH < H - top - bottom ? top + (H - top - bottom - treeH) / 2 : top;
@@ -889,7 +1173,7 @@ export class TreeViewer {
     const st = this.state;
     const x = px == null ? this.width / 2 : px;
     const y = py == null ? this.height / 2 : py;
-    if (st.layout === 'radial') {
+    if (this._uniform()) {
       const k = Math.min(Math.max(st.k * factor, 0.02), 60);
       const f = k / st.k;
       st.cx = x - (x - st.cx) * f;
@@ -916,7 +1200,7 @@ export class TreeViewer {
 
   panBy(dx, dy) {
     const st = this.state;
-    if (st.layout === 'radial') { st.cx += dx; st.cy += dy; }
+    if (this._uniform()) { st.cx += dx; st.cy += dy; }
     else { st.tx += dx; st.ty += dy; }
     st.autoFit = false;
     this._clamp();
@@ -928,7 +1212,7 @@ export class TreeViewer {
     const st = this.state;
     const W = this.width;
     const H = this.height;
-    if (st.layout === 'radial') {
+    if (this._uniform()) {
       const r = RADIAL_R * st.k;
       st.cx = Math.min(Math.max(st.cx, -r + 60), W + r - 60);
       st.cy = Math.min(Math.max(st.cy, -r + 60), H + r - 60);
@@ -944,6 +1228,7 @@ export class TreeViewer {
     const rect = this.host.getBoundingClientRect();
     const first = this.width === undefined;
     this.width = Math.max(rect.width, 50);
+    this._calloutCards = null;  // the cards' width follows the view
     this.height = Math.max(rect.height, 50);
     this.svg.setAttribute('width', this.width);
     this.svg.setAttribute('height', this.height);
@@ -964,20 +1249,22 @@ export class TreeViewer {
   _draw() {
     const st = this.state;
     const radial = st.layout === 'radial';
-    this.svg.classList.toggle('is-radial', radial);
+    const uniform = this._uniform();
+    this.svg.classList.toggle('is-radial', uniform);
     this.gScene.setAttribute(
       'transform',
-      radial ? `translate(${st.cx},${st.cy}) scale(${st.k})` : `translate(${st.tx},${st.ty}) scale(${st.sx},${st.sy})`
+      uniform ? `translate(${st.cx},${st.cy}) scale(${st.k})` : `translate(${st.tx},${st.ty}) scale(${st.sx},${st.sy})`
     );
     // dotted guide lines turn into a grey haze when rows are only a pixel or two apart
-    const tipSpacing = radial ? (RADIAL_SPAN * RADIAL_R * st.k) / this.leaves.length : st.sy;
+    const tipSpacing = uniform ? (RADIAL_SPAN * RADIAL_R * st.k) / this.leaves.length : st.sy;
     this.gLeaders.style.display = tipSpacing < 3 ? 'none' : '';
     this._placeStrips();
-    const labelsShown = radial ? this._drawRadialLabels() : this._drawRectLabels();
-    this._drawColumns(labelsShown && !radial);
+    const labelsShown = st.layout === 'unrooted' ? this._drawUnrootedLabels() : radial ? this._drawRadialLabels() : this._drawRectLabels();
+    this._drawColumns(labelsShown && !uniform);
     this._drawHeaders();
     this._drawSupport();
     this._drawMarkers();
+    this._drawCallouts();
     this._drawScaleBar();
     this.hint.classList.toggle('is-visible', !labelsShown);
   }
@@ -989,6 +1276,7 @@ export class TreeViewer {
 
   _placeStrips() {
     const st = this.state;
+    if (st.layout === 'unrooted') { this._drawUnrootedStrips(); return; }
     const groups = this.gStrips.children;
     for (let j = 0; j < groups.length; j++) {
       if (st.layout === 'radial') {
@@ -1001,12 +1289,12 @@ export class TreeViewer {
   }
 
   _labelJoin(data) {
-    const italic = ITALIC_COLUMNS.has(String(this.state.labelBy || '').toLowerCase());
+    const column = String(this.state.labelBy || '').toLowerCase();
     return d3.select(this.gLabels)
       .selectAll('text')
       .data(data, (d) => d.leaf.did)
       .join('text')
-      .attr('class', (d) => 'tv-label' + (d.label.collapsed ? ' is-collapsed' : d.label.fromId ? ' is-fallback' : italic ? ' is-italic' : '')
+      .attr('class', (d) => 'tv-label' + (d.label.collapsed ? ' is-collapsed' : d.label.fromId ? ' is-fallback' : isItalicLabel(column, d.label.text) ? ' is-italic' : '')
         + (this.selection === d.leaf ? ' is-selected' : '') + (this.isEmphasised(d.leaf) ? ' is-reference' : ''))
       .text((d) => shorten(d.label.text, LABEL_MAX_CHARS));
   }
@@ -1043,6 +1331,109 @@ export class TreeViewer {
       .attr('text-anchor', 'start')
       .attr('transform', (d) => `translate(${d.x},${d.y})`)
       .attr('dy', '0.32em');
+    return true;
+  }
+
+  /** Up to this many tips, fitting the unrooted tree leaves room around it for labels. */
+  _uLabelLimit() {
+    return Math.round((this.width + this.height) / 7);
+  }
+
+  /** Unrooted layout: each cell is a short stroke beyond the tip, pointing away from it; one path per colour. */
+  _drawUnrootedStrips() {
+    const groups = this.gStrips.children;
+    if (!groups.length) return;
+    const tips = this._uVisibleTips(60);
+    // as thick as the tips are far apart, within limits
+    const width = Math.max(2.5, Math.min(STRIP_W, (RADIAL_SPAN * RADIAL_R * this.state.k) / this.leaves.length));
+    this.stripTracks.forEach((track, j) => {
+      const g = groups[j];
+      g.removeAttribute('transform');
+      g.textContent = '';
+      const r0 = 6 + j * STRIP_STEP;
+      const r1 = r0 + STRIP_W;
+      const seg = (t, a, b) => {
+        const c = Math.cos(t.leaf.uang);
+        const s = Math.sin(t.leaf.uang);
+        return `M${t.x + a * c},${t.y + a * s}L${t.x + b * c},${t.y + b * s}`;
+      };
+      const byValue = new Map();
+      let frame = '';
+      for (const t of tips) {
+        const color = track.color(t.leaf);
+        if (!color) continue;
+        const value = track.text(t.leaf);
+        const key = color + '\u0000' + value;
+        if (!byValue.has(key)) byValue.set(key, { color, value, d: '' });
+        byValue.get(key).d += seg(t, r0, r1);
+        if (track.outline && this.isEmphasised(t.leaf)) frame += seg(t, r0 - 1.5, r1 + 1.5);
+      }
+      if (frame) g.append(el('path', { d: frame, class: 'tv-strip-seg-ref', 'stroke-width': width + 3 }));
+      for (const v of byValue.values()) {
+        const path = el('path', { d: v.d, class: 'tv-strip-seg', stroke: v.color, 'stroke-width': width });
+        path.__strip = { track, title: track.title, value: v.value, count: 1 };
+        g.append(path);
+      }
+    });
+  }
+
+  _drawUnrootedLabels() {
+    const tips = this._uVisibleTips(200);
+    if (tips.length > 4000) {
+      this._labelJoin([]);
+      return false;
+    }
+    // tips can sit close together anywhere, so a label is drawn only where it has room:
+    // points along its whole length must be a line height away from every label already placed (grid lookup)
+    const extra = 6 + (this.stripTracks.length ? 6 + this._stripsWidth() : 0);
+    const gap = LABEL_FONT * 0.95;
+    const grid = new Map();
+    const cell = (x, y) => Math.floor(x / gap) + ',' + Math.floor(y / gap);
+    const free = (x, y) => {
+      const cx = Math.floor(x / gap);
+      const cy = Math.floor(y / gap);
+      for (let i = -1; i <= 1; i++) {
+        for (let j = -1; j <= 1; j++) {
+          for (const q of grid.get((cx + i) + ',' + (cy + j)) || []) if (Math.hypot(q[0] - x, q[1] - y) < gap) return false;
+        }
+      }
+      return true;
+    };
+    const data = [];
+    // emphasised and selected tips first, so they keep their label in a crowd
+    tips.sort((a, b) => (this.isEmphasised(b.leaf) || this.selection === b.leaf ? 1 : 0) - (this.isEmphasised(a.leaf) || this.selection === a.leaf ? 1 : 0));
+    const ctx = this._measureCtx;
+    ctx.font = `${LABEL_FONT * 0.92}px ${getComputedStyle(this.host).fontFamily}`;
+    for (const t of tips) {
+      const theta = t.leaf.uang;
+      const c = Math.cos(theta);
+      const s = Math.sin(theta);
+      const x = t.x + extra * c;
+      const y = t.y + extra * s;
+      const label = this.labelFor(t.leaf);
+      const length = ctx.measureText(shorten(label.text, LABEL_MAX_CHARS)).width;
+      const pts = [];
+      for (let d = 0; d <= length; d += gap * 0.8) pts.push([x + d * c, y + d * s]);
+      if (!pts.every(([px, py]) => free(px, py))) continue;
+      for (const q of pts) {
+        const key = cell(q[0], q[1]);
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(q);
+      }
+      data.push({ leaf: t.leaf, label, x, y, theta });
+    }
+    if (!data.length || data.length < tips.length * 0.05) {   // almost nothing fits: ask to zoom instead
+      this._labelJoin([]);
+      return false;
+    }
+    this._labelJoin(data)
+      .attr('font-size', LABEL_FONT * 0.92)
+      .attr('dy', '0.32em')
+      .attr('text-anchor', (d) => (Math.cos(d.theta) < 0 ? 'end' : 'start'))
+      .attr('transform', (d) => {
+        const deg = (d.theta * 180) / Math.PI;
+        return `translate(${d.x},${d.y}) rotate(${Math.cos(d.theta) < 0 ? deg + 180 : deg})`;
+      });
     return true;
   }
 
@@ -1142,7 +1533,7 @@ export class TreeViewer {
   _drawHeaders() {
     const g = this.gHeaders;
     g.textContent = '';
-    if (this.state.layout === 'radial' || !this.tracks.length) return;
+    if (this._uniform() || !this.tracks.length) return;
     const left = this._alignedX() + 2;
     const top = this._top();
     g.append(el('rect', { class: 'tv-header-band', x: left, y: 0, width: Math.max(this.width - left, 0), height: top - 10 }));
@@ -1165,14 +1556,19 @@ export class TreeViewer {
   _drawSupport() {
     const st = this.state;
     const radial = st.layout === 'radial';
+    const unrooted = st.layout === 'unrooted';
     const support = [];
     const lengths = [];
-    const spacing = radial ? (RADIAL_SPAN * RADIAL_R * st.k) / this.leaves.length : st.sy;
+    const spacing = radial || unrooted ? (RADIAL_SPAN * RADIAL_R * st.k) / this.leaves.length : st.sy;
     const wantSupport = st.showSupport && this.hasSupport;
     const wantLengths = st.showLengths && this.hasLengths;
     const room = spacing >= 11;
     const onScreen = (x, y) => x >= -20 && x <= this.width + 20 && y >= -20 && y <= this.height + 20;
     const point = (n, dist) => {
+      if (unrooted) {
+        const [x, y] = this._uPoint(n, dist);
+        return [st.cx + x * st.k, st.cy + y * st.k];
+      }
       if (radial) {
         const theta = this._theta(n);
         const r = (dist / this.maxDist) * RADIAL_R * st.k;
@@ -1188,7 +1584,7 @@ export class TreeViewer {
       }
     }
     if (wantLengths && room) {
-      const pxPerUnit = radial ? (RADIAL_R * st.k) / this.maxDist : st.sx;
+      const pxPerUnit = unrooted ? this._uScale * st.k : radial ? (RADIAL_R * st.k) / this.maxDist : st.sx;
       for (const n of this.nodes) {
         if (!n.parent || n.length == null) continue;
         const text = formatLength(n.length);
@@ -1226,7 +1622,7 @@ export class TreeViewer {
   _drawScaleBar() {
     if (!this.hasLengths) { this.scaleBar.style.display = 'none'; return; }
     const st = this.state;
-    const pxPerUnit = st.layout === 'radial' ? (st.k * RADIAL_R) / this.maxDist : st.sx;
+    const pxPerUnit = st.layout === 'unrooted' ? this._uScale * st.k : st.layout === 'radial' ? (st.k * RADIAL_R) / this.maxDist : st.sx;
     const len = niceLength(110 / pxPerUnit);
     this.scaleBar.style.display = '';
     this.scaleBar.querySelector('.tv-scalebar-line').style.width = len * pxPerUnit + 'px';
@@ -1251,8 +1647,7 @@ export class TreeViewer {
       const rect = svg.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const radial = this.state.layout === 'radial';
-      if (radial || e.ctrlKey || e.metaKey) {
+      if (this._uniform() || e.ctrlKey || e.metaKey) {
         this.zoomBy(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0018)), x, y);
       } else {
         this.panBy(-e.deltaX, -e.deltaY);
@@ -1286,7 +1681,9 @@ export class TreeViewer {
         const rect = this.host.getBoundingClientRect();
         const cls = drag.target.classList;
         const cell = cls && (cls.contains('tv-coltext') || cls.contains('tv-img')) ? d3.select(drag.target).datum() : null;
-        if (cls && cls.contains('tv-marker')) this._emit('markerclick', { marker: d3.select(drag.target).datum().marker, x: e.clientX - rect.left, y: e.clientY - rect.top });
+        const calloutEl = drag.target.closest && drag.target.closest('.tv-callout');
+        if (calloutEl) this._emit('calloutclick', { callout: d3.select(calloutEl).datum().callout, x: e.clientX - rect.left, y: e.clientY - rect.top });
+        else if (cls && cls.contains('tv-marker')) this._emit('markerclick', { marker: d3.select(drag.target).datum().marker, x: e.clientX - rect.left, y: e.clientY - rect.top });
         else if (node) this._emit('nodeclick', { node, x: e.clientX - rect.left, y: e.clientY - rect.top });
         else if (cell && cell.urls) this._emit('imageclick', cell);
         else if (cell && cell.href) window.open(cell.href, '_blank', 'noopener');

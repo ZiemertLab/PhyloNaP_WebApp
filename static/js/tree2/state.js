@@ -97,7 +97,7 @@ async function pipe(bytes, stream) {
 /** Compact form for the link: short keys, clades as [node, branch, shade]. */
 function pack(view, fp) {
   const p = { f: fp };
-  if (view.layout !== 'rect') p.l = 1;
+  if (view.layout !== 'rect') p.l = view.layout === 'unrooted' ? 2 : 1;
   if (view.labelBy !== undefined) p.b = view.labelBy || '';
   if (view.align) p.a = 1;
   if (view.hideIds) p.m = 1;
@@ -118,7 +118,7 @@ function pack(view, fp) {
 
 function unpack(p) {
   const view = defaultView();
-  if (p.l) view.layout = 'radial';
+  if (p.l) view.layout = p.l === 2 ? 'unrooted' : 'radial';
   if (p.b !== undefined) view.labelBy = p.b || null;
   view.align = !!p.a;
   view.hideIds = !!p.m;
@@ -188,7 +188,7 @@ export function toFile(view, datasetId, viewer) {
 export function fromFile(file, viewer) {
   if (!file || file.phylonap_view !== 1) throw new Error('This is not a PhyloNaP view settings file.');
   const view = defaultView();
-  view.layout = file.layout === 'radial' ? 'radial' : 'rect';
+  view.layout = ['radial', 'unrooted'].includes(file.layout) ? file.layout : 'rect';
   if (file.label_tips_by !== undefined) view.labelBy = file.label_tips_by === 'ID' ? null : file.label_tips_by;
   view.align = !!file.align_labels;
   view.hideIds = !!file.hide_ids_where_label_is_empty;

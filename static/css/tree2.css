@@ -1575,3 +1575,47 @@ details[open] > .tv-card-title-fold {
 .tv-label.is-reference { font-weight: 700; fill: var(--tv-ink); }
 .tv-strip-ref { fill: none; stroke: var(--tv-ink); stroke-width: 1.5px; vector-effect: non-scaling-stroke; pointer-events: none; }
 .tv-strip-ref-arc { fill: none; stroke: var(--tv-ink); stroke-width: 14px; vector-effect: non-scaling-stroke; pointer-events: none; }
+.tv-site-caveat { margin: 2px 0 6px; font-size: 12px; }
+.tv-site-counts { color: var(--tv-muted, inherit); }
+/* unrooted layout: strip cells are short strokes beyond each tip, drawn in screen pixels */
+.tv-strip-seg { fill: none; stroke-linecap: butt; }
+.tv-strip-seg-ref { fill: none; stroke: var(--tv-ink); stroke-linecap: butt; pointer-events: none; }
+
+/* ---------- callouts: annotated tips (MITE entries) as cards beside the tree ---------- */
+
+.tv-callout {
+  cursor: pointer;
+}
+
+.tv-callout rect {
+  fill: var(--tv-surface);
+  stroke-width: 1.25px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.18));
+}
+
+.tv-callout.is-active rect {
+  stroke-width: 2.25px;
+}
+
+.tv-callout-title {
+  font-size: 14px;
+  font-weight: 700;
+  fill: var(--tv-ink);
+}
+
+.tv-callout-sub {
+  font-size: 12px;
+  fill: var(--tv-muted);
+}
+
+.tv-callout-line {
+  fill: none;
+  stroke-width: 1.2px;
+  stroke-opacity: 0.75;
+  pointer-events: none;
+}
+
+.tv-callout-line.is-active {
+  stroke-width: 1.8px;
+  stroke-opacity: 1;
+}

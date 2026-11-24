@@ -5,7 +5,7 @@
 // and all styling is written as attributes, so the SVG opens the same way in
 // Illustrator, Inkscape, Affinity or a browser.
 
-import { RADIAL_SPAN, RADIAL_START, formatLength } from './viewer.js';
+import { RADIAL_SPAN, RADIAL_START, formatLength, calloutCard, stackCallouts, calloutPath } from './viewer.js';
 
 const FONT = 'Helvetica, Arial, sans-serif';
 const PX_PER_MM = 96 / 25.4;
@@ -13,6 +13,7 @@ const PX_PER_PT = 96 / 72;
 const INK = '#1a1a1a';
 const MUTED = '#666666';
 const ITALIC_COLUMNS = new Set(['species', 'genus', 'organism']);
+const MIXED_LABEL_COLUMNS = new Set(['tip label']);  // MITE IDs and species names: only the species are italic
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const f = (n) => (Math.round(n * 100) / 100).toString();
@@ -58,7 +59,8 @@ async function dataUrl(url) {
  * @returns {Promise<{svg: string, width: number, height: number, widthMm: number, heightMm: number, notes: string[]}>}
  */
 export async function buildFigure(viewer, o) {
-  const radial = viewer.state.layout === 'radial';
+  const radial = viewer.state.layout !== 'rect';   // circular or unrooted: no text columns or structures
+  const unrooted = viewer.state.layout === 'unrooted';
   const leaves = viewer.leaves;
   const n = leaves.length;
   const fontPx = o.labelPt * PX_PER_PT;
@@ -75,7 +77,8 @@ export async function buildFigure(viewer, o) {
   const stripStep = stripW + 2;
   const stripsW = stripTracks.length ? stripTracks.length * stripStep + 3 : 0;
 
-  const italic = typeof o.labels === 'string' && ITALIC_COLUMNS.has(o.labels.toLowerCase());
+  const labelColumn = typeof o.labels === 'string' ? o.labels.toLowerCase() : '';
+  const italicText = (text) => ITALIC_COLUMNS.has(labelColumn) || (MIXED_LABEL_COLUMNS.has(labelColumn) && !/^MITE\d/.test(text));
   const labelOf = (leaf) => {
     if (leaf.collapsed) {
       const shared = typeof o.labels === 'string' ? viewer.valueFor(leaf, o.labels) : '';
@@ -83,7 +86,7 @@ export async function buildFigure(viewer, o) {
     }
     if (typeof o.labels === 'string') {
       const v = viewer.valueFor(leaf, o.labels);
-      if (v) return { text: shorten(v, 60), italic, weak: false, bold: viewer.isEmphasised(leaf) };
+      if (v) return { text: shorten(v, 60), italic: italicText(v), weak: false, bold: viewer.isEmphasised(leaf) };
       if (o.idFallback === false) return { text: '', italic: false, weak: true };
     }
     return { text: leaf.name, italic: false, weak: typeof o.labels === 'string', bold: viewer.isEmphasised(leaf) };
@@ -101,7 +104,8 @@ export async function buildFigure(viewer, o) {
       const ring = stripTracks.findIndex((t) => t.title === legend.title);
       const rings = stripTracks.length;
       const where = radial && rings > 1
-        ? ` (ring ${ring + 1} of ${rings}${ring === 0 ? ', innermost' : ring === rings - 1 ? ', outermost' : ''})` : '';
+        ? unrooted ? ` (strip ${ring + 1} of ${rings}, counted from the tips)`
+          : ` (ring ${ring + 1} of ${rings}${ring === 0 ? ', innermost' : ring === rings - 1 ? ', outermost' : ''})` : '';
       out.push(`<text x="${f(margin)}" y="${f(y)}" font-size="${f(fontPx)}" fill="${INK}"><tspan font-weight="bold">${esc(legend.title)}</tspan>${where ? `<tspan fill="${MUTED}">${esc(where)}</tspan>` : ''}</text>`);
       y += line * 1.15;
       let x = margin;
@@ -126,6 +130,9 @@ export async function buildFigure(viewer, o) {
   }
 
   const titleH = o.title ? fontPx * 1.5 * 1.3 + 6 : 0;
+  // where a callout's line starts, in figure coordinates: (leaf index) -> { x, y }; set by each layout
+  let anchorOf = null;
+  const labelEnd = (labels, i) => (labels[i] && labels[i].text ? textWidth(labels[i].text, fontPx, labels[i].italic ? 'italic' : '') + 2 : 0);
   const scaleH = o.scaleBar && viewer.hasLengths ? fontPx + 14 : 0;
   let H;
 
@@ -238,6 +245,11 @@ export async function buildFigure(viewer, o) {
       out.push(`<text transform="translate(${f(sx + stripW / 2)},${f(top - 4)}) rotate(-50)" font-size="${f(fontPx)}" font-weight="bold" fill="${INK}">${esc(shorten(track.title, 18))}</text>`);
     });
     x += stripsW;
+    const labelX = x;
+    anchorOf = (i) => ({
+      x: showLabels && labels[i].text ? (aligned ? labelX + 2 : X(leaves[i].tipDist) + 3) + labelEnd(labels, i) : X(leaves[i].tipDist) + 4,
+      y: Y(i),
+    });
     if (showLabels) {
       leaves.forEach((leaf, i) => {
         const lx = aligned ? x + 2 : X(leaf.tipDist) + 3;
@@ -271,6 +283,129 @@ export async function buildFigure(viewer, o) {
     if (scaleH) {
       const len = niceLength(viewer.maxDist * 0.2);
       const px = (len / viewer.maxDist) * treeW;
+      out.push(`<path d="M${f(margin)},${f(y + 8)}H${f(margin + px)}" stroke="${INK}" stroke-width="0.8" fill="none"/>`,
+        `<text x="${f(margin + px + 4)}" y="${f(y + 8 + fontPx * 0.34)}" font-size="${f(fontPx)}" fill="${INK}">${esc(String(parseFloat(len.toPrecision(3))))}</text>`);
+      y += scaleH;
+    }
+    drawLegend(y, W);
+  } else if (unrooted) {
+    // ================= unrooted =================
+    viewer._unrootedLayout();
+    const box = viewer._uBox;
+    let showLabels = o.labels !== false;
+    const labels = showLabels ? leaves.map(labelOf) : [];
+    let labelW = showLabels ? Math.max(...labels.map((l) => textWidth(l.text, fontPx, l.italic ? 'italic' : ''))) + 6 : 0;
+    const around = () => stripsW + (stripsW ? 4 : 0) + labelW + 4;
+    let sc = (W - 2 * margin - 2 * around()) / Math.max(box.w, box.h, 1);
+    // tips spread round the tree; when on average they are closer than a line of text, leave labels out
+    if (showLabels && (Math.PI * Math.max(box.w, box.h) * Math.max(sc, 0)) / n < fontPx * 0.9) {
+      showLabels = false;
+      labelW = 0;
+      sc = (W - 2 * margin - 2 * around()) / Math.max(box.w, box.h, 1);
+      notes.push('Tip labels are left out because the tips are too close together at this size. Use a larger width or collapse clades.');
+    }
+    if (sc * Math.max(box.w, box.h) < W * 0.3) {
+      sc = (W * 0.3) / Math.max(box.w, box.h, 1);
+      W = sc * box.w + 2 * (around() + margin);
+      notes.push('The figure is wider than asked for, to fit the labels.');
+    }
+    const top = margin + titleH + around();
+    const cx = W / 2;
+    const cy = top + (box.h * sc) / 2;
+    const treeBottom = top + box.h * sc + around();
+    H = treeBottom + scaleH + legendHeight(W) + margin;
+    const X = (x) => cx + x * sc;
+    const Y = (y) => cy + y * sc;
+    const pointAt = (node, dist) => { const [x, y] = viewer._uPoint(node, dist); return [X(x), Y(y)]; };
+    const stroke = 0.7;
+
+    for (const [ref, style] of viewer.cladeStyles) {
+      const node = viewer.byRef.get(ref);
+      if (!node || !style.shade) continue;
+      const pts = [[node.px, node.py], viewer._uPoint(node, node.parent ? (node.parent.dist + node.dist) / 2 : 0)];
+      for (let i = node.y0; i <= node.y1; i++) pts.push([leaves[i].qx, leaves[i].qy]);
+      const hull = d3.polygonHull(pts);
+      if (hull) out.push(`<path d="M${hull.map((q) => f(X(q[0])) + ',' + f(Y(q[1]))).join('L')}Z" fill="${style.shade}" fill-opacity="0.16"/>`);
+    }
+    for (const node of viewer.nodes) {
+      const color = branchColor(node);
+      if (node.parent) {
+        out.push(`<path d="M${f(X(node.parent.px))},${f(Y(node.parent.py))}L${f(X(node.px))},${f(Y(node.py))}" fill="none" stroke="${color}" stroke-width="${stroke}" stroke-linecap="round"/>`);
+      }
+      if (node.collapsed) {
+        const half = Math.min((node.ua1 - node.ua0) / 2, 0.35);
+        const reach = Math.hypot(node.qx - node.px, node.qy - node.py) * sc;
+        const end = (a) => `${f(X(node.px) + reach * Math.cos(a))},${f(Y(node.py) + reach * Math.sin(a))}`;
+        out.push(`<path d="M${f(X(node.px))},${f(Y(node.py))}L${end(node.uang - half)}L${end(node.uang + half)}Z" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="${stroke}" stroke-linejoin="round"/>`);
+      }
+    }
+    const spacious = (Math.PI * Math.max(box.w, box.h) * sc) / n >= fontPx * 0.6;
+    if (o.support && viewer.hasSupport && spacious) {
+      for (const node of viewer.internals) {
+        if (node.support == null || !node.parent) continue;
+        const text = node.supportRaw && node.supportRaw.includes('/') ? node.supportRaw
+          : String(node.support >= 0 && node.support <= 1 ? Math.round(node.support * 100) : Math.round(node.support));
+        out.push(`<text x="${f(X(node.px) - 1.5)}" y="${f(Y(node.py) - 1.5)}" font-size="${f(fontPx * 0.72)}" text-anchor="end" fill="${MUTED}">${esc(text)}</text>`);
+      }
+    }
+    if (o.lengths && viewer.hasLengths && spacious) {
+      const size = fontPx * 0.72;
+      const perUnit = viewer._uScale * sc;
+      for (const node of viewer.nodes) {
+        if (!node.parent || node.length == null) continue;
+        const text = formatLength(node.length);
+        if (node.length * perUnit < text.length * size * 0.56 + 1) continue;
+        const [x, y] = pointAt(node, node.dist - node.length / 2);
+        out.push(`<text x="${f(x)}" y="${f(y + size * 0.95)}" font-size="${f(size)}" text-anchor="middle" fill="${MUTED}">${esc(text)}</text>`);
+      }
+    }
+    for (const marker of viewer.markers) {
+      const at = viewer.locateMarker(marker);
+      if (!at) continue;
+      const [x, y] = pointAt(at.node, at.dist);
+      out.push(`<circle cx="${f(x)}" cy="${f(y)}" r="${f(Math.max(2, marker.radius * 0.6))}" fill="${marker.color}" stroke="#ffffff" stroke-width="0.8"/>`);
+    }
+    // strips: a short stroke beyond each tip, pointing away from it
+    const cellW = Math.max(1.2, Math.min(stripW, (Math.PI * Math.max(box.w, box.h) * sc) / n));
+    stripTracks.forEach((track, j) => {
+      const r0 = 3 + j * stripStep;
+      const r1 = r0 + stripW;
+      const byColor = new Map();
+      let frame = '';
+      leaves.forEach((leaf) => {
+        const color = track.color(leaf);
+        if (!color) return;
+        const c = Math.cos(leaf.uang);
+        const s2 = Math.sin(leaf.uang);
+        const x = X(leaf.qx);
+        const y = Y(leaf.qy);
+        const seg = (a, b) => `M${f(x + a * c)},${f(y + a * s2)}L${f(x + b * c)},${f(y + b * s2)}`;
+        byColor.set(color, (byColor.get(color) || '') + seg(r0, r1));
+        if (track.outline && viewer.isEmphasised(leaf)) frame += seg(r0 - 0.8, r1 + 0.8);
+      });
+      if (frame) out.push(`<path d="${frame}" fill="none" stroke="${INK}" stroke-width="${f(cellW + 1.6)}"/>`);
+      for (const [color, d] of byColor) out.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${f(cellW)}"/>`);
+    });
+    anchorOf = (i) => {
+      const leaf = leaves[i];
+      const r = (showLabels && labels[i].text ? 3 + (stripsW ? stripsW + 2 : 0) + labelEnd(labels, i) : 4);
+      return { x: X(leaf.qx) + r * Math.cos(leaf.uang), y: Y(leaf.qy) + r * Math.sin(leaf.uang) };
+    };
+    if (showLabels) {
+      leaves.forEach((leaf, i) => {
+        if (!labels[i].text) return;
+        const a = leaf.uang;
+        const r = 3 + (stripsW ? stripsW + 2 : 0);
+        const deg = (a * 180) / Math.PI;
+        const flip = Math.cos(a) < 0;
+        out.push(`<text transform="translate(${f(X(leaf.qx) + r * Math.cos(a))},${f(Y(leaf.qy) + r * Math.sin(a))}) rotate(${f(flip ? deg + 180 : deg)})" dy="${f(fontPx * 0.34)}" text-anchor="${flip ? 'end' : 'start'}" ${labelAttrs(labels[i])}>${esc(labels[i].text)}</text>`);
+      });
+    }
+    let y = treeBottom;
+    if (scaleH) {
+      const perUnit = viewer._uScale * sc;
+      const len = niceLength((box.w * sc * 0.2) / perUnit);
+      const px = len * perUnit;
       out.push(`<path d="M${f(margin)},${f(y + 8)}H${f(margin + px)}" stroke="${INK}" stroke-width="0.8" fill="none"/>`,
         `<text x="${f(margin + px + 4)}" y="${f(y + 8 + fontPx * 0.34)}" font-size="${f(fontPx)}" fill="${INK}">${esc(String(parseFloat(len.toPrecision(3))))}</text>`);
       y += scaleH;
@@ -386,6 +521,12 @@ export async function buildFigure(viewer, o) {
         start = end + 1;
       }
     });
+    anchorOf = (i) => {
+      const a = angle(leaves[i].y);
+      const r = showLabels && labels[i].text ? (aligned ? R : rad(leaves[i].tipDist)) + 3 + (stripsW ? stripsW + 2 : 0) + labelEnd(labels, i)
+        : rad(leaves[i].tipDist) + 4;
+      return { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+    };
     if (showLabels) {
       leaves.forEach((leaf, i) => {
         const a = angle(leaf.y);
@@ -404,6 +545,51 @@ export async function buildFigure(viewer, o) {
       y += scaleH;
     }
     drawLegend(y, W);
+  }
+
+  // ---- callouts: a card per annotated tip in a column beside the tree (both sides for round layouts) ----
+  if (o.callouts && viewer.callouts.length && anchorOf) {
+    const titlePx = fontPx * 1.5;
+    const subPx = fontPx * 1.2;
+    const gapX = fontPx * 3;
+    const items = [];
+    for (const callout of viewer.callouts) {
+      const i = leaves.findIndex((leaf) => leaf.tips.includes(callout.tip));
+      if (i < 0) continue;  // hidden clade
+      const a = anchorOf(i);
+      const card = calloutCard(callout, titlePx, subPx, Math.max(W * 0.45, titlePx * 12), FONT);
+      items.push({ callout, card, a, y: a.y, h: card.h, side: !radial || a.x >= W / 2 ? 'right' : 'left' });
+    }
+    if (items.length) {
+      const colW = (side) => Math.max(0, ...items.filter((it) => it.side === side).map((it) => it.card.w));
+      const shift = colW('left') ? colW('left') + gapX : 0;
+      const rightX = W + shift + gapX;
+      const top = margin + titleH;
+      let bottom = H - margin;
+      for (const side of ['left', 'right']) {
+        const col = items.filter((it) => it.side === side);
+        if (!col.length) continue;
+        const need = col.reduce((sum, it) => sum + it.h + fontPx * 0.6, 0);
+        if (top + need > bottom) bottom = top + need;
+        const tops = stackCallouts(col, top, bottom, fontPx * 0.6);
+        col.forEach((it, k) => { it.top = tops[k]; it.x = side === 'right' ? rightX : margin; });
+      }
+      H = Math.max(H, bottom + margin);
+      const cards = [];
+      for (const it of items.sort((p, q) => (p.callout.active ? 1 : 0) - (q.callout.active ? 1 : 0))) {
+        const ax = it.a.x + shift;
+        const cy = it.top + it.card.h / 2;
+        const edge = it.side === 'right' ? it.x : it.x + it.card.w;
+        cards.push(`<path d="${calloutPath(ax, it.a.y, edge, cy)}" fill="none" stroke="${it.callout.color}" stroke-width="${f(it.callout.active ? 1.4 : 0.9)}"/>`,
+          `<rect x="${f(it.x)}" y="${f(it.top)}" width="${f(it.card.w)}" height="${f(it.card.h)}" rx="${f(fontPx * 0.6)}" fill="#ffffff" stroke="${it.callout.color}" stroke-width="${f(it.callout.active ? 1.8 : 1)}"/>`,
+          `<text x="${f(it.x + it.card.pad)}" y="${f(it.top + it.card.pad * 0.7 + titlePx)}" font-size="${f(titlePx)}" font-weight="bold" fill="${INK}">${esc(it.card.title)}</text>`);
+        if (it.card.sub) cards.push(`<text x="${f(it.x + it.card.pad)}" y="${f(it.top + it.card.pad * 0.7 + titlePx * 1.15 + subPx * 1.1)}" font-size="${f(subPx)}" fill="${MUTED}">${esc(it.card.sub)}</text>`);
+      }
+      const body = out.splice(0, out.length);
+      out.push(`<g transform="translate(${f(shift)},0)">`, ...body, '</g>', ...cards);
+      W = W + shift + (colW('right') ? gapX + colW('right') + margin : 0);
+      notes.push('The MITE annotations are placed beside the tree, so the figure is wider than the width asked for.');
+    }
   }
 
   if (o.title) {

@@ -415,3 +415,15 @@ Answered 2026-11-15:
 
 - Uploaded (not submitted) trees are not kept on the server, so they are not shareable by link; the JSON settings file is the way to share them. Decided.
 - Domains: design for both HMM matches and catalytic sites. Decided.
+
+## Unrooted layout (2026-11-19)
+
+Third layout button, "Unrooted", next to Rectangular and Circular.
+- Equal-angle layout (Felsenstein): every clade gets a fan proportional to its tips and branches are drawn at their lengths. Collapsed clades count as sqrt(tips), up to 12, so their triangle shows.
+- Zoom and pan as in the circular view. Clicking branches and tips, colouring, background, collapsing, hiding, rerooting, markers, support values and branch lengths all work.
+- Colour strips are short strokes beyond each tip, redrawn for the tips on screen. Reference proteins (catalytic sites) are framed and bold.
+- Labels are drawn only where they don't overlap, checked along their whole length. Zooming in shows more.
+- "Align labels", text columns and structures are not offered, as in the circular view.
+- Saved views and links keep the layout (`l: 2`).
+- Export draws the same layout.
+- Possible improvement: equal-daylight passes for a better spread when one clade is very large.

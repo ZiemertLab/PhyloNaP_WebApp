@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% if mite and mite.focus %}{{ mite.focus }} – {% endif %}PhyloNaP tree</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  {% block css %}{% endblock %}
+  <link href="{{ url_for('static', filename='css/tree2_embed.css') }}?v=3" rel="stylesheet">
+</head>
+<body class="tv-embed">
+  {% set full_url = url_for('tree_renderer', dataset_id=dataset_id, mite=mite.focus if mite and mite.focus else None, _external=True) %}
+  <header class="tv-embed-bar">
+    <a class="tv-embed-brand" href="{{ url_for('home', _external=True) }}" target="_blank" rel="noopener" title="PhyloNaP: phylogenies of natural product enzymes">PhyloNaP</a>
+    <span class="tv-embed-title" title="{{ dataset_id }}{% if dataset_name %} · {{ dataset_name }}{% endif %}">
+      {% if superfamily_name is defined and superfamily_name is matches('^Superfamily_\\d+$') and superfamily_hmm_names %}{{ superfamily_hmm_names | join(', ') }}{% else %}{{ superfamily_name }}{% endif %}
+      <span class="tv-embed-id">{{ dataset_id }}</span>
+    </span>
+    {% if mite and mite.entries %}
+    <span class="tv-embed-legend" title="Enzymes with a MITE entry are marked on the tree">
+      {% if mite.focus %}<span class="tv-embed-dot is-focus"></span>{{ mite.focus }}{% endif %}
+      <span class="tv-embed-dot"></span>other MITE entries
+    </span>
+    {% endif %}
+    {% if mite and mite.otherDatasets %}
+    <label class="tv-embed-also">Also in
+      <select onchange="if (this.value) location.href = this.value">
+        <option value="">{{ dataset_id }}</option>
+        {% for other in mite.otherDatasets %}
+        <option value="{{ url_for('embed_tree', dataset_id=other, mite=mite.focus) }}">{{ other }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <span class="tv-embed-spacer"></span>
+    <button type="button" class="tv-embed-btn" id="tv-mite-callouts" aria-pressed="true" hidden
+      title="Show the MITE annotations of the MITE entries beside the tree">MITE annotations</button>
+    <button type="button" class="tv-embed-btn" id="tv-embed-details" aria-pressed="false" aria-controls="tv-panel">Details</button>
+    <a class="tv-embed-btn tv-embed-open" href="{{ full_url }}" target="_blank" rel="noopener">Open in PhyloNaP&nbsp;&#8599;</a>
+  </header>
+
+  {% block content %}{% endblock %}
+
+  <script>
+    (function () {
+      var button = document.getElementById('tv-embed-details');
+      function setOpen(open) {
+        document.body.classList.toggle('tv-embed-panel-open', open);
+        button.setAttribute('aria-pressed', String(open));
+        window.dispatchEvent(new Event('resize'));
+      }
+      button.addEventListener('click', function () {
+        setOpen(!document.body.classList.contains('tv-embed-panel-open'));
+      });
+      // when the viewer shows details of a tip or clade, the panel opens to show them
+      var card = document.getElementById('tv-selection-card');
+      if (card) new MutationObserver(function () { if (!card.hidden) setOpen(true); })
+        .observe(card, { attributes: true, attributeFilter: ['hidden'] });
+    })();
+  </script>
+  {% block js %}{% endblock %}
+</body>
+</html>

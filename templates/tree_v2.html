@@ -1,7 +1,7 @@
-{% extends "base.html" %}
+{% extends "embed_base.html" if embed else "base.html" %}
 
 {% block css %}
-<link href="{{ url_for('static', filename='css/tree2.css') }}?v=32" rel="stylesheet" />
+<link href="{{ url_for('static', filename='css/tree2.css') }}?v=45" rel="stylesheet" />
 {% endblock %}
 
 {% block content %}
@@ -12,6 +12,8 @@
       <div class="tv-group tv-segmented" role="group" aria-label="Layout">
         <button type="button" class="tv-btn" data-tv-layout="rect" aria-pressed="true">Rectangular</button>
         <button type="button" class="tv-btn" data-tv-layout="radial" aria-pressed="false">Circular</button>
+        <button type="button" class="tv-btn" data-tv-layout="unrooted" aria-pressed="false"
+          title="Unrooted tree: no root is assumed, branches spread out from the centre">Unrooted</button>
       </div>
 
       <div class="tv-group">
@@ -43,6 +45,8 @@
           title="Show the length of each branch">Lengths</button>
       </div>
 
+      {% if not embed %}<button type="button" class="tv-btn" id="tv-mite-callouts" aria-pressed="true" hidden
+        title="Show the MITE annotations of the MITE entries beside the tree">MITE annotations</button>{% endif %}
       <button type="button" class="tv-btn" id="tv-export-open" title="Make a publication-ready figure of the tree as shown">Export figure</button>
       <span class="tv-structure" id="tv-structure"></span>
       <span class="tv-count" id="tv-count"></span>
@@ -111,7 +115,7 @@
         <label for="tv-label-by">Label tips by</label>
         <select id="tv-label-by" class="tv-select"></select>
       </div>
-      <div class="tv-field">
+      <div class="tv-field" id="tv-align-row">
         <label for="tv-align">Align labels</label>
         <input type="checkbox" id="tv-align">
       </div>
@@ -245,6 +249,7 @@
         <label><input type="checkbox" id="tv-ex-scale"> Scale bar</label>
         <label><input type="checkbox" id="tv-ex-support"> Support values</label>
         <label><input type="checkbox" id="tv-ex-lengths"> Branch lengths</label>
+        <label hidden title="The MITE annotation cards shown beside the tree"><input type="checkbox" id="tv-ex-callouts"> MITE annotations</label>
         <label title="Tips without a value in the chosen field get no label instead of their sequence ID"><input type="checkbox" id="tv-ex-hide-ids"> No ID where the label is empty</label>
       </div>
       <p class="tv-note">The figure shows the tree as it is now: colours, collapsed and hidden clades, and rooting.</p>
@@ -296,9 +301,11 @@
   'clientData': client_data | default(false),
   'info': {'name': dataset_name | default(none), 'model': tree_model | default(none), 'rooting': rooting_method | default(none)},
   'placement': placement | default(none),
-  'bootstrapMapping': bootstrap_mapping | default(none)
+  'bootstrapMapping': bootstrap_mapping | default(none),
+  'mite': mite | default(none),
+  'embed': embed | default(false)
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/field_descriptions.js') }}"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
-<script type="module" src="{{ url_for('static', filename='js/tree2/main.js') }}?v=32"></script>
+<script type="module" src="{{ url_for('static', filename='js/tree2/main.js') }}?v=45"></script>
 {% endblock %}
