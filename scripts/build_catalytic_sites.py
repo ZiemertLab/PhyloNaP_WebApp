@@ -21,6 +21,10 @@ given datasets, using the residue numbers in the full reference sequences. Use i
 the reference proteins are in another dataset too, or after an alignment was recomputed
 (give the same dataset as source and target).
 
+A file filled in by hand from scripts/catalytic_template/ has no alignment columns yet:
+save it as <dataset folder>/<ID>_catalytic.json and run --from <ID> <ID> to add them.
+Fields whose name starts with "_" (the template's help texts) are dropped.
+
 Only the Python standard library is needed. All M-CSA residues and entries are
 downloaded once per run and matched to the datasets locally. A catalytic-site file
 from another source (anything but "source": "M-CSA") is never overwritten.
@@ -219,8 +223,9 @@ def transfer(source, source_id, dataset, db_dir):
     full = read_fasta(os.path.join(db_dir, dataset['sequences']))
     maps, by_column, skipped = {}, {}, []
     for site in source['sites']:
-        extra = {k: v for k, v in site.items() if k not in ('name', 'column', 'catalytic', 'evidence')}
+        extra = {k: v for k, v in site.items() if k not in ('name', 'column', 'catalytic', 'evidence') and not k.startswith('_')}
         for e in site['evidence']:
+            e = {k: v for k, v in e.items() if not k.startswith('_')}
             tip, letter = e['tip'], THREE_TO_ONE.get(e['residue'][:3])
             if tip not in alignment or tip not in full:
                 skipped.append(dict(e, reason='the reference sequence is not in this dataset'))
@@ -247,15 +252,28 @@ def transfer(source, source_id, dataset, db_dir):
         sites.append(dict({'name': name, 'column': column + 1, 'catalytic': sorted({e['residue'][:3] for e in evidence})},
                           **by_column[column]['extra'], evidence=evidence))
     placed_tips = {e['tip'] for site in sites for e in site['evidence']}
-    record = {k: v for k, v in source.items() if k not in ('sites', 'not_placed', 'alignment', 'references')}
+    record = {k: v for k, v in source.items()
+              if k not in ('sites', 'not_placed', 'alignment', 'references', 'placed_from') and not k.startswith('_')}
+    if source_id != dataset['dataset_id']:
+        record['placed_from'] = source_id
+    elif source.get('placed_from'):
+        record['placed_from'] = source['placed_from']
     record.update({
         'alignment': os.path.basename(dataset['alignment']),
-        'placed_from': source_id if source_id != dataset['dataset_id'] else source.get('placed_from', source_id),
-        'references': [r for r in source['references'] if r['tip'] in placed_tips],
+        'references': [{k: v for k, v in r.items() if not k.startswith('_')} for r in source['references'] if r['tip'] in placed_tips],
         'sites': sites,
         'not_placed': [{k: e.get(k) for k in ('uniprot', 'tip', 'residue', 'resid', 'mcsa_id', 'reason')} for e in skipped],
     })
     return record
+
+
+def placeholders(value, where=''):
+    """Fields still holding a template text such as '<YYYY-MM-DD>' (see scripts/catalytic_template/)."""
+    if isinstance(value, dict):
+        return [w for k, v in value.items() for w in placeholders(v, where + '.' + k if where else k)]
+    if isinstance(value, list):
+        return [w for i, v in enumerate(value) for w in placeholders(v, '%s[%d]' % (where, i))]
+    return [where] if isinstance(value, str) and value.startswith('<') and value.endswith('>') else []
 
 
 def main():
@@ -291,6 +309,10 @@ def main():
                 json.dump(record, handle, indent=1, ensure_ascii=False)
             print('%s: %d positions placed from %s (%d residues not placed) -> %s' % (
                 dataset_id, len(record['sites']), args.source, len(record['not_placed']), target))
+            for e in record['not_placed']:
+                print('  not placed: %s of %s: %s' % (e.get('residue'), e.get('tip'), e.get('reason')))
+            for where in placeholders(record):
+                print('  still a template placeholder: ' + where)
         return
     print('downloading M-CSA residues and entries ...', file=sys.stderr)
     mcsa = Mcsa()

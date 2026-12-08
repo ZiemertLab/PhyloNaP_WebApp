@@ -1608,6 +1608,11 @@ details[open] > .tv-card-title-fold {
   fill: var(--tv-muted);
 }
 
+.tv-callout-aside {
+  font-size: 12px;
+  fill: var(--tv-muted);
+}
+
 .tv-callout-line {
   fill: none;
   stroke-width: 1.2px;

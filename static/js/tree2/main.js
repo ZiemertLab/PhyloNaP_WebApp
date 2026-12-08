@@ -138,10 +138,10 @@ function readPayload() {
   };
 }
 
-/** The dataset's annotation columns first, then any other fields present in the table. */
+/** The dataset's annotation columns first, then any other fields present in the table. Fields empty for every tip are left out. */
 function splitColumns(data) {
   const present = new Set();
-  for (const row of data.metadata) for (const k in row) present.add(k);
+  for (const row of data.metadata) for (const k in row) if (!isEmpty(row[k])) present.add(k);
   present.delete('ID');
   const main = data.columns.filter((c) => present.has(c));
   const other = [...present].filter((c) => !main.includes(c)).sort((a, b) => a.localeCompare(b));
@@ -482,6 +482,28 @@ function init() {
     changed();
   }
 
+  /** Whether any tip has a value in a field with one of these names, or this annotation source. */
+  function hasData(names, source) {
+    const fields = cols.all.filter((c) => names.includes(c.toLowerCase().replace(/[^a-z0-9]/g, '')));
+    const sourceCol = cols.all.find((c) => c.toLowerCase().replace(/[^a-z0-9]/g, '') === 'annotationsource');
+    return data.metadata.some((row) => fields.some((c) => !isEmpty(row[c]))
+      || (source && sourceCol && String(row[sourceCol] || '').toLowerCase().replace(/[^a-z0-9]/g, '') === source));
+  }
+
+  /** A line for a section when the dataset has no sequences from MIBiG, Swiss-Prot or MITE. */
+  function missingSourcesNote(sectionId) {
+    if (sectionId === 'context') {
+      return hasData(['mibigid', 'mibig'], 'mibig') ? null : 'No sequence in this dataset comes from MIBiG.';
+    }
+    if (sectionId === 'function') {
+      const lacking = [];
+      if (!hasData(['uniprotid', 'uniprot'], 'swissprot')) lacking.push('Swiss-Prot');
+      if (!hasData(['miteid', 'mite'], 'mite')) lacking.push('MITE');
+      return lacking.length ? 'No sequence in this dataset has a ' + lacking.join(' or ') + ' entry.' : null;
+    }
+    return null;
+  }
+
   function renderAnnotations() {
     const box = $('tv-annotations');
     box.textContent = '';
@@ -539,8 +561,10 @@ function init() {
       if (section.id === 'catalytic' && data.catalytic.caveat) {
         box.append(h('p', { class: 'tv-note tv-site-caveat' }, data.catalytic.caveat));
       }
+      const missing = missingSourcesNote(section.id);
+      if (missing) box.append(h('p', { class: 'tv-note tv-section-empty' }, missing));
       if (!section.columns.length) {
-        box.append(h('p', { class: 'tv-note tv-section-empty' }, section.placeholder || 'No fields in this dataset.'));
+        if (!missing) box.append(h('p', { class: 'tv-note tv-section-empty' }, section.placeholder || 'No fields in this dataset.'));
         continue;
       }
       for (const column of section.columns) {
@@ -1609,10 +1633,12 @@ function init() {
   // Every tip with a MITE entry gets a dot; the entry the page was opened for is larger,
   // in another colour, with a pulsing ring, and the view is zoomed to it.
 
-  if (data.mite && data.mite.entries.length && !data.placement) {
+  const mibigOf = Object.entries((data.mite && data.mite.mibig) || {});
+  if (data.mite && (data.mite.entries.length || mibigOf.length) && !data.placement) {
     // the linked entry in PhyloNaP burgundy, the other MITE entries in MITE teal (mite.lisc.univie.ac.at)
     const MITE_COLOR = '#116789';
     const FOCUS_COLOR = '#7b1b38';
+    const MIBIG_COLOR = '#8dbccd';     // lighter teal: other tips from a MIBiG cluster
     const leafByName = new Map(viewer.srcLeaves.map((leaf) => [leaf.name, leaf]));
     const byTip = new Map();
     for (const e of data.mite.entries) {
@@ -1629,22 +1655,37 @@ function init() {
         title: ids.join(', ') + '\n' + tip,
       };
     });
+    const mibigMarkers = mibigOf.filter(([tip]) => leafByName.has(tip)).map(([tip, ids]) => ({
+      key: 'mibig:' + tip, edge: leafByName.get(tip).id, distal: 0, radius: 3.5, inset: 5, color: MIBIG_COLOR, title: 'MIBiG: ' + ids + '\n' + tip,
+    }));
+    let mibigOn = true;
+    const mibigButton = $('tv-mibig-dots');
+    // MITE dots last, so they are drawn over the MIBiG ones
+    const applyMarkers = () => {
+      viewer.setMarkers(mibigOn ? [...mibigMarkers, ...markers] : markers);
+      if (mibigButton) mibigButton.setAttribute('aria-pressed', String(mibigOn));
+    };
+    if (mibigButton && mibigMarkers.length) {
+      mibigButton.hidden = false;
+      mibigButton.addEventListener('click', () => { mibigOn = !mibigOn; applyMarkers(); });
+    }
     viewer.on('markerclick', ({ marker, x, y }) => {
       const at = viewer.locateMarker(marker);
       if (at) openPopover({ node: at.node, x, y });
     });
-    // callouts: a card per MITE entry beside the tree (MITE ID; enzyme · tailoring · description),
+    // callouts: a card per MITE entry beside the tree (MITE ID and MIBiG ID; enzyme · tailoring · description),
     // joined to its tip by a line. On by default; the "MITE annotations" button turns them off and on.
     const calloutsByTip = new Map();
     for (const e of data.mite.entries) {
       if (!leafByName.has(e.tip)) continue;
-      const c = calloutsByTip.get(e.tip) || { ids: [], summary: e.summary || '' };
+      const c = calloutsByTip.get(e.tip) || { ids: [], mibig: [], summary: e.summary || '' };
       if (!c.ids.includes(e.mite)) c.ids.push(e.mite);
+      for (const b of e.mibig || []) if (!c.mibig.includes(b)) c.mibig.push(b);
       calloutsByTip.set(e.tip, c);
     }
     const callouts = [...calloutsByTip].map(([tip, c]) => {
       const isFocus = c.ids.includes(focus);
-      return { key: 'mite:' + tip, tip, title: c.ids.join(', '), subtitle: c.summary, color: isFocus ? FOCUS_COLOR : MITE_COLOR, active: isFocus };
+      return { key: 'mite:' + tip, tip, title: c.ids.join(', '), aside: c.mibig.join(', '), subtitle: c.summary, color: isFocus ? FOCUS_COLOR : MITE_COLOR, active: isFocus };
     });
     let calloutsOn = true;
     const calloutButton = $('tv-mite-callouts');
@@ -1652,7 +1693,7 @@ function init() {
       viewer.setCallouts(calloutsOn ? callouts : []);
       if (calloutButton) calloutButton.setAttribute('aria-pressed', String(calloutsOn));
     };
-    if (calloutButton) {
+    if (calloutButton && callouts.length) {
       calloutButton.hidden = false;
       calloutButton.addEventListener('click', () => { calloutsOn = !calloutsOn; applyCallouts(); });
     }
@@ -1662,7 +1703,7 @@ function init() {
       if (at) openPopover({ node: at.node, x, y });
     });
     startMite = () => {
-      viewer.setMarkers(markers);
+      applyMarkers();
       applyCallouts();
       // open on the whole tree: the dots and callout cards show where every MITE entry sits
       viewer.fit(true);

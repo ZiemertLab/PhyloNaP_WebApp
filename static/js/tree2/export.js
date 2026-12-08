@@ -583,6 +583,7 @@ export async function buildFigure(viewer, o) {
         cards.push(`<path d="${calloutPath(ax, it.a.y, edge, cy)}" fill="none" stroke="${it.callout.color}" stroke-width="${f(it.callout.active ? 1.4 : 0.9)}"/>`,
           `<rect x="${f(it.x)}" y="${f(it.top)}" width="${f(it.card.w)}" height="${f(it.card.h)}" rx="${f(fontPx * 0.6)}" fill="#ffffff" stroke="${it.callout.color}" stroke-width="${f(it.callout.active ? 1.8 : 1)}"/>`,
           `<text x="${f(it.x + it.card.pad)}" y="${f(it.top + it.card.pad * 0.7 + titlePx)}" font-size="${f(titlePx)}" font-weight="bold" fill="${INK}">${esc(it.card.title)}</text>`);
+        if (it.card.aside) cards.push(`<text x="${f(it.x + it.card.pad + it.card.asideX)}" y="${f(it.top + it.card.pad * 0.7 + titlePx)}" font-size="${f(it.card.asidePx)}" fill="${MUTED}">${esc(it.card.aside)}</text>`);
         if (it.card.sub) cards.push(`<text x="${f(it.x + it.card.pad)}" y="${f(it.top + it.card.pad * 0.7 + titlePx * 1.15 + subPx * 1.1)}" font-size="${f(subPx)}" fill="${MUTED}">${esc(it.card.sub)}</text>`);
       }
       const body = out.splice(0, out.length);

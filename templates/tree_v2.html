@@ -1,7 +1,7 @@
 {% extends "embed_base.html" if embed else "base.html" %}
 
 {% block css %}
-<link href="{{ url_for('static', filename='css/tree2.css') }}?v=45" rel="stylesheet" />
+<link href="{{ url_for('static', filename='css/tree2.css') }}?v=49" rel="stylesheet" />
 {% endblock %}
 
 {% block content %}
@@ -45,6 +45,8 @@
           title="Show the length of each branch">Lengths</button>
       </div>
 
+      {% if not embed %}<button type="button" class="tv-btn" id="tv-mibig-dots" aria-pressed="true" hidden
+        title="Mark the other enzymes that belong to a MIBiG cluster">MIBiG</button>{% endif %}
       {% if not embed %}<button type="button" class="tv-btn" id="tv-mite-callouts" aria-pressed="true" hidden
         title="Show the MITE annotations of the MITE entries beside the tree">MITE annotations</button>{% endif %}
       <button type="button" class="tv-btn" id="tv-export-open" title="Make a publication-ready figure of the tree as shown">Export figure</button>
@@ -96,6 +98,13 @@
       <h2 class="tv-card-title">Placement of {{ placement.query }}</h2>
       <div id="tv-placement"></div>
     </section>
+    {% endif %}
+
+    {% if embed %}
+    <p class="tv-embed-more">
+      This preview shows MITE and MIBiG annotations only. All annotations, sequences and tools for this tree
+      are on <a href="{{ url_for('tree_renderer', dataset_id=dataset_id, mite=mite.focus if mite and mite.focus else None, _external=True) }}" target="_blank" rel="noopener">its PhyloNaP page&nbsp;&#8599;</a>
+    </p>
     {% endif %}
 
     <section class="tv-card tv-selection-card" id="tv-selection-card" hidden>
@@ -307,5 +316,5 @@
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/field_descriptions.js') }}"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
-<script type="module" src="{{ url_for('static', filename='js/tree2/main.js') }}?v=45"></script>
+<script type="module" src="{{ url_for('static', filename='js/tree2/main.js') }}?v=49"></script>
 {% endblock %}

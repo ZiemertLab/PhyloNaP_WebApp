@@ -61,6 +61,10 @@ html, body.tv-embed {
   background: #7b1b38;  /* PhyloNaP burgundy */
 }
 
+.tv-embed-dot.is-mibig {
+  background: #8dbccd;  /* lighter teal */
+}
+
 .tv-embed-also select {
   margin-left: 4px;
   font: inherit;
@@ -157,9 +161,30 @@ html, body.tv-embed {
 
 @media (max-width: 480px) {
   .tv-embed-title,
-  .tv-embed-also {
+  .tv-embed-also,
+  #tv-mibig-dots {
     display: none;
   }
+}
+
+.tv-embed-more {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid #116789;  /* MITE teal */
+  background: #f1f7f9;
+  color: #4b5563;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tv-embed-more a {
+  color: #7b1b38;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.tv-embed-more a:hover {
+  text-decoration: underline;
 }
 
 /* MITE entries on the tree */
@@ -168,22 +193,38 @@ html, body.tv-embed {
   cursor: default;
 }
 
-/* message page (unknown MITE ID, missing dataset) */
-
-.tv-embed-message-page {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
+/* message page (no tree for a MITE entry, missing dataset) */
 
 .tv-embed-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: calc(100% - 39px);
+  padding: 16px;
   text-align: center;
   color: #6b7280;
-  padding: 16px;
 }
 
-.tv-embed-message .tv-embed-brand {
-  font-size: 18px;
+.tv-embed-message-icon {
+  width: 56px;
+  height: 42px;
+  margin-bottom: 12px;
+  color: #116789;  /* MITE teal */
+  opacity: 0.45;
+}
+
+.tv-embed-message h1 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2328;
+}
+
+.tv-embed-message p {
+  max-width: 420px;
+  margin: 0;
+  line-height: 1.45;
 }
 
 .tv-embed-btn[hidden] {

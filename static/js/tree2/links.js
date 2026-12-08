@@ -8,6 +8,15 @@ const TARGETS = [
   { column: 'MITE_ID', name: 'MITE', url: 'https://bioregistry.io/mite:{id}', description: 'Metabolic information' },
   { column: 'GCF_ID', name: 'PanBGC', url: 'https://panbgc-db.cs.uni-tuebingen.de/bgc/{id}', description: 'Protein family information' },
   { column: 'KEGG_Reaction', name: 'KEGG', url: 'https://www.kegg.jp/entry/{id}', description: 'KEGG reaction information' },
+  // asdb5_region and asdb5_region_other hold e.g. GCF_009706495.1#r1c1: the genome's antiSMASH page and the region on it
+  {
+    column: 'asdb5_region', name: 'antiSMASH DB', description: 'Biosynthetic gene cluster region (antiSMASH database 5)',
+    link: (id) => {
+      const [genome, region] = id.split('#');
+      return 'https://antismash-db.secondarymetabolites.org/output/' + encodeURIComponent(genome) + '/index.html'
+        + (region ? '#' + encodeURIComponent(region) : '');
+    },
+  },
 ];
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -25,7 +34,7 @@ export function targetFor(column) {
 
 function cleanId(raw, target) {
   let id = String(raw).trim();
-  if (target.url.includes('bioregistry.io')) id = id.split('.')[0];
+  if ((target.url || '').includes('bioregistry.io')) id = id.split('.')[0];
   switch (target.name) {
     case 'UniProt':
       return id.replace(/^(UniProt:|UP:)/i, '');
@@ -54,7 +63,7 @@ export function linkedParts(column, value) {
     return text.split(/[;,|]/).map((s) => s.trim()).filter((s) => !NOT_AN_ID.has(s.toLowerCase())).map((raw) => {
       const id = cleanId(raw, target);
       return id
-        ? { text: id, url: target.url.replace('{id}', encodeURIComponent(id)), title: target.name + ' — ' + target.description }
+        ? { text: id, url: target.link ? target.link(id) : target.url.replace('{id}', encodeURIComponent(id)), title: target.name + ' — ' + target.description }
         : { text: raw };
     });
   }

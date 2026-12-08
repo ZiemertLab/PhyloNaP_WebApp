@@ -22,9 +22,9 @@ const IMAGE_COL_W = 124;               // image column width in px
 const IMAGE_MAX = 112;                 // largest thumbnail size in px
 const IMAGE_ROW = 56;                  // row height used when thumbnails are shown
 const ITALIC_COLUMNS = new Set(['species', 'genus', 'organism']);
-// the embed's 'Tip label' mixes MITE IDs with species names: only the species are italic
+// the embed's 'Tip label' mixes MITE and MIBiG IDs with species names: only plain species are italic
 const MIXED_LABEL_COLUMNS = new Set(['tip label']);
-const isItalicLabel = (column, text) => ITALIC_COLUMNS.has(column) || (MIXED_LABEL_COLUMNS.has(column) && !/^MITE\d/.test(text));
+const isItalicLabel = (column, text) => ITALIC_COLUMNS.has(column) || (MIXED_LABEL_COLUMNS.has(column) && !/^(MITE|BGC)\d/.test(text));
 
 function el(name, attrs) {
   const node = document.createElementNS(SVG_NS, name);
@@ -66,9 +66,16 @@ export function calloutCard(callout, titlePx, subPx, maxW, font) {
   };
   const title = fitText(callout.title, titlePx, 'bold');
   const sub = fitText(callout.subtitle, subPx);
-  const w = Math.min(maxW, Math.max(measure(title, titlePx, 'bold'), sub ? measure(sub, subPx) : 0) + 2 * pad);
+  // aside: a lighter note after the title on the same line (MIBiG ID); left out when it doesn't fit
+  const titleW = measure(title, titlePx, 'bold');
+  const asidePx = subPx;
+  const asideGap = titlePx * 0.5;
+  let aside = callout.aside || '';
+  if (aside && titleW + asideGap + measure(aside, asidePx) > maxW - 2 * pad) aside = '';
+  const lineW = titleW + (aside ? asideGap + measure(aside, asidePx) : 0);
+  const w = Math.min(maxW, Math.max(lineW, sub ? measure(sub, subPx) : 0) + 2 * pad);
   const h = pad * 1.4 + titlePx * 1.15 + (sub ? subPx * 1.35 : 0);
-  return { title, sub, w, h, pad };
+  return { title, aside, asideX: titleW + asideGap, asidePx, sub, w, h, pad };
 }
 
 /**
@@ -510,6 +517,7 @@ export class TreeViewer {
         const c = enter.append('g');
         c.append('rect');
         c.append('text').attr('class', 'tv-callout-title');
+        c.append('text').attr('class', 'tv-callout-aside');
         c.append('text').attr('class', 'tv-callout-sub');
         return c;
       })
@@ -521,6 +529,9 @@ export class TreeViewer {
     cardsSel.select('.tv-callout-title')
       .attr('x', (d) => d.card.pad).attr('y', (d) => d.card.pad * 0.7 + CALLOUT.titlePx)
       .text((d) => d.card.title);
+    cardsSel.select('.tv-callout-aside')
+      .attr('x', (d) => d.card.pad + d.card.asideX).attr('y', (d) => d.card.pad * 0.7 + CALLOUT.titlePx)
+      .text((d) => d.card.aside);
     cardsSel.select('.tv-callout-sub')
       .attr('x', (d) => d.card.pad).attr('y', (d) => d.card.pad * 0.7 + CALLOUT.titlePx * 1.15 + CALLOUT.subPx * 1.1)
       .text((d) => d.card.sub);

@@ -21,13 +21,15 @@ export const SECTIONS = [
   {
     id: 'function',
     title: 'Functional annotation',
-    columns: ['enzymefunction', 'functioncategory', 'function', 'gene', 'entryname', 'proteinname', 'proteinnames', 'ec', 'ecnumber',
-      'rhea', 'keggreaction', 'miteid', 'mite', 'cogcategory', 'cog', 'substrate', 'reaction'],
+    columns: ['referenceannotation', 'proteinname', 'proteinnames', 'keggrclass', 'keggreaction', 'pdbids', 'pdb', 'uniprotid', 'uniprot',
+      'miteid', 'mite', 'enzymefunction', 'functioncategory', 'function', 'gene', 'entryname', 'ec', 'ecnumber',
+      'rhea', 'cogcategory', 'cog', 'substrate', 'reaction'],
   },
   {
     id: 'context',
     title: 'Genomic context',
-    columns: ['cluster', 'gcfid', 'gcf', 'mibig', 'mibigid', 'biosynclass', 'product', 'bgc', 'bgcproduct', 'genomeid', 'genome'],
+    columns: ['bgctype', 'asdb5region', 'asdb5regionother', 'npstructure', 'npname', 'mibigid', 'mibig', 'gcfog', 'gcfid', 'gcf', 'cluster',
+      'biosynclass', 'product', 'bgc', 'bgcproduct', 'genomeid', 'genome'],
   },
   { id: 'catalytic', title: 'Catalytic site (M-CSA)', columns: [], optional: true },
   { id: 'domains', title: 'Domains', columns: [], placeholder: 'Domain annotations are not available yet.' },
@@ -71,14 +73,18 @@ export function groupColumns(columns, otherColumns, assigned) {
     bySection.get(id).push(col);
   };
   for (const col of columns) place(col, 'other');
-  for (const col of otherColumns) bySection.get(explicit.has(col) && bySection.has(explicit.get(col)) ? explicit.get(col) : 'other').push(col);
+  // fields outside the dataset's own column list go to a section too when their name is known
+  for (const col of otherColumns) place(col, 'other');
 
-  // taxonomy reads best from broad to narrow
-  const rank = (c) => {
-    const i = SECTIONS[0].columns.indexOf(norm(c));
-    return i === -1 ? 99 : i;
-  };
-  bySection.get('taxonomy').sort((a, b) => rank(a) - rank(b));
+  // taxonomy reads best from broad to narrow; the other sections follow their lists above
+  for (const s of SECTIONS) {
+    if (!s.columns.length) continue;
+    const rank = (c) => {
+      const i = s.columns.indexOf(norm(c));
+      return i === -1 ? 99 : i;
+    };
+    bySection.get(s.id).sort((a, b) => rank(a) - rank(b));
+  }
 
   return SECTIONS.map((s) => ({ id: s.id, title: s.title, placeholder: s.placeholder, optional: s.optional, columns: bySection.get(s.id) }));
 }

@@ -251,6 +251,7 @@ def find_structure_images(df):
 
 
 MITE_ID_RE = re.compile(r'MITE\d{7}')
+MIBIG_ID_RE = re.compile(r'BGC\d{7}')
 _MITE_INDEX = None
 
 
@@ -287,11 +288,22 @@ MITE_ANNOTATION_FIELDS = ['enzymename', 'genename', 'tailoring', 'functioncatego
 EMBED_LABEL = 'Tip label'
 
 
+def mibig_ids(df):
+    """MIBiG cluster IDs of every row ('BGC0000033, BGC0000269', without versions; '' for none)."""
+    out = pd.Series([''] * len(df), index=df.index)
+    for col in df.columns:
+        if re.sub(r'[^a-z0-9]', '', str(col).lower()) in ('mibigid', 'mibig'):
+            found = df[col].astype(str).map(lambda v: ', '.join(dict.fromkeys(MIBIG_ID_RE.findall(v))))
+            out = out.where(out != '', found)
+    return out
+
+
 def embed_metadata(df):
     """The small annotation table sent to an embedded tree.
 
-    Keeps the tip ID, a tip label (the MITE ID for MITE entries, the species for every other
-    tip), the species, and the MITE annotation fields, filled for MITE entries only.
+    Keeps the tip ID, a tip label (the MITE ID for MITE entries; the species for every other tip,
+    after its MIBiG ID if it has one), the species, the MIBiG ID, and the MITE annotation fields,
+    filled for MITE entries only.
     Returns (table, columns in display order, the MITE annotation columns).
     """
     norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
@@ -304,7 +316,10 @@ def embed_metadata(df):
         mite_ids = mite_ids.where(mite_ids != '', found)
     is_mite = mite_ids != ''
     species = df[species_col].where(df[species_col].notna(), None) if species_col else pd.Series([None] * len(df), index=df.index)
-    out[EMBED_LABEL] = mite_ids.where(is_mite, species)
+    mibig = mibig_ids(df)
+    with_mibig = [f"{b} · {s}" if isinstance(s, str) and s.strip() else b for b, s in zip(mibig, species)]
+    labels = species.where(mibig == '', pd.Series(with_mibig, index=df.index, dtype=object))
+    out[EMBED_LABEL] = mite_ids.where(is_mite, labels)
     out['MITE_ID'] = mite_ids.where(is_mite, None)
     if species_col:
         out['Species'] = species
@@ -314,12 +329,17 @@ def embed_metadata(df):
         col = next((c for c in df.columns if norm[c] == field and c not in used), None)
         if col is None:
             continue
+        if field in ('mibigid', 'mibig'):
+            continue     # shown for every tip, below
         values = df[col].where(is_mite & df[col].notna(), None)
         values = values.where(values.astype(str).str.strip().str.lower() != 'no description', None)
         if values.notna().any():
             used.add(col)
             out[col] = values
             annotation_cols.append(col)
+    if (mibig != '').any():
+        out['MIBiG_ID'] = mibig.where(mibig != '', None)
+        annotation_cols.append('MIBiG_ID')
     columns = [EMBED_LABEL] + (['Species'] if species_col else []) + annotation_cols
     return out, columns, annotation_cols
 
@@ -331,12 +351,14 @@ MITE_SUMMARY_FIELDS = [('enzymename', 'genename'), ('tailoring', 'functioncatego
 def find_mite_entries(df):
     """[{'tip', 'mite', 'summary'}] for every MITE ID in a dataset's annotation table.
 
-    summary is e.g. 'AviG4 · Methylation · O-methyltransferase', for the callout cards on the tree.
+    summary is e.g. 'AviG4 · Methylation · O-methyltransferase', and mibig the MIBiG cluster IDs
+    (BGC0000033, without the version), for the callout cards on the tree.
     """
     norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
     columns = [c for c in df.columns if norm[c] in ('mite', 'miteid')]
     if not columns or 'ID' not in df.columns:
         return []
+    mibig_of = mibig_ids(df)
     summary_cols = []
     for options in MITE_SUMMARY_FIELDS:
         col = next((c for f in options for c in df.columns if norm[c] == f), None)
@@ -354,8 +376,10 @@ def find_mite_entries(df):
                 v = '' if v is None or v != v else str(v).strip()
                 if v and v.lower() != 'no description' and v not in parts:
                     parts.append(v)
+            mibig = [b for b in mibig_of[idx].split(', ') if b]
             for mite_id in ids:
-                entries.append({'tip': str(df.at[idx, 'ID']), 'mite': mite_id, 'summary': ' · '.join(parts)})
+                entries.append({'tip': str(df.at[idx, 'ID']), 'mite': mite_id, 'mibig': mibig,
+                                'summary': ' · '.join(parts)})
     return entries
 
 
@@ -1015,7 +1039,9 @@ def register_routes(app):
 
                 app.logger.error(error_msg)
                 if embed:
-                    return render_template('embed_message.html', message=error_msg), 404
+                    return render_template(
+                        'embed_message.html', title="This tree is not available right now",
+                        text="It may have been updated or moved. The PhyloNaP website has the current trees."), 404
                 return render_template('error.html', error_message=error_msg), 404
             
             # Get file paths from the dataset record
@@ -1069,7 +1095,7 @@ def register_routes(app):
             app.logger.info(f"Metadata loaded: {len(df)} rows, {len(df.columns)} columns")
             app.logger.debug(f"Metadata columns: {metadata_columns}")
 
-            # an embedded tree gets only the tip labels and the MITE annotations, not the whole table
+            # an embedded tree gets only the tip labels, MIBiG IDs and MITE annotations, not the whole table
             full_df = df
             default_tip_label = dataset.get('default_tip_label')
             mite_columns = []
@@ -1103,6 +1129,10 @@ def register_routes(app):
                           if r['dataset_id'] != dataset['id']] if focus else []
                 mite = {'focus': focus, 'entries': entries, 'otherDatasets': sorted(set(others)),
                         'columns': mite_columns}
+                mite_tips = {e['tip'] for e in entries}
+                # tips of characterised clusters that are not MITE entries: {tip: 'BGC0000033'}
+                mite['mibig'] = {tip: bgc for tip, bgc in zip(full_df['ID'].astype(str), mibig_ids(full_df))
+                                 if bgc and tip not in mite_tips}
 
             return render_template(template_name,
                              embed=embed,
@@ -1155,8 +1185,11 @@ def register_routes(app):
         mite_id = mite_id.strip().upper()
         entries = mite_index(app.config['DATABASE_DIR']).get(mite_id)
         if not entries:
-            response = app.make_response((render_template(
-                'embed_message.html', message=f"{mite_id} is not in any PhyloNaP tree yet."), 404))
+            # a normal state, not an error: most MITE entries have no tree yet
+            response = app.make_response(render_template(
+                'embed_message.html', title=f"No PhyloNaP tree for {mite_id} yet",
+                text="PhyloNaP doesn't have a tree with this enzyme yet. "
+                     "When its enzyme family is added, the tree will show up here."))
             return _embed_headers(response)
         args = request.args.to_dict()
         args['mite'] = mite_id
