@@ -13,6 +13,8 @@ from flask import Flask, render_template, request, redirect, url_for, Response, 
 from flask import send_from_directory
 from werkzeug.utils import secure_filename
 import os
+import csv
+import gzip
 import json
 import pandas as pd
 import ast
@@ -137,6 +139,248 @@ def _parse_newick_internal_nodes(nwk_str):
             if name:
                 current_leaves.add(name)
     return results
+
+
+_STRUCTURE_IMAGE_INDEX = None
+
+
+def _structure_image_index():
+    """List the structure images shipped in static/ once, grouped by ID.
+
+    Returns {'bgc': {'BGC0000001': ['BGC0000001_1.png', ...]},
+             'reaction': {'MITE0000001': ['MITE0000001_reaction_1.png', ...]}}
+    The folders are read on first use; restart the app after adding images.
+    """
+    global _STRUCTURE_IMAGE_INDEX
+    if _STRUCTURE_IMAGE_INDEX is not None:
+        return _STRUCTURE_IMAGE_INDEX
+    static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+    index = {'bgc': {}, 'reaction': {}}
+    patterns = {
+        'bgc': ('images', re.compile(r'^(BGC\d+(?:\.\d+)?)_(\d+)\.png$')),
+        'reaction': ('images_reactions', re.compile(r'^(.+)_reaction_(\d+)(?:_(\d+))?\.png$')),
+    }
+    for kind, (folder, pattern) in patterns.items():
+        try:
+            names = os.listdir(os.path.join(static_dir, folder))
+        except OSError:
+            names = []
+        found = {}
+        for name in names:
+            m = pattern.match(name)
+            if m:
+                order = tuple(int(g) if g else 0 for g in m.groups()[1:])
+                found.setdefault(m.group(1), []).append((order, name))
+        index[kind] = {key: [name for _, name in sorted(files)] for key, files in found.items()}
+    _STRUCTURE_IMAGE_INDEX = index
+    return index
+
+
+AMINO_ACIDS_THREE = {
+    'A': 'Ala', 'R': 'Arg', 'N': 'Asn', 'D': 'Asp', 'C': 'Cys', 'Q': 'Gln', 'E': 'Glu', 'G': 'Gly',
+    'H': 'His', 'I': 'Ile', 'L': 'Leu', 'K': 'Lys', 'M': 'Met', 'F': 'Phe', 'P': 'Pro', 'S': 'Ser',
+    'T': 'Thr', 'W': 'Trp', 'Y': 'Tyr', 'V': 'Val', 'U': 'Sec', 'O': 'Pyl',
+}
+
+
+def load_catalytic_sites(catalytic_path, alignment_path):
+    """M-CSA catalytic sites of a dataset (from scripts/build_catalytic_sites.py), with the
+    amino acid of every sequence at each site read from the alignment file.
+
+    The stored record holds only the sites and their alignment columns; here the column of
+    each site is cut out of the alignment, so `values` maps tip -> one three-letter code
+    (or 'gap') per site. Returns None when the record or the alignment cannot be used.
+    """
+    with open(catalytic_path) as f:
+        record = json.load(f)
+    sites = record.get('sites') or []
+    if not sites or not alignment_path or not os.path.exists(alignment_path):
+        return None
+    columns = [site['column'] - 1 for site in sites]
+    values = {}
+    for seq in SeqIO.parse(alignment_path, 'fasta'):
+        row = str(seq.seq)
+        cells = []
+        for col in columns:
+            letter = row[col].upper() if col < len(row) else '-'
+            cells.append('gap' if letter in '-.' else AMINO_ACIDS_THREE.get(letter, letter))
+        values[seq.id] = cells
+    # the columns belong to the alignment the record was built from; if the reference
+    # residues are no longer there, the alignment changed and the record must be rebuilt
+    for i, site in enumerate(sites):
+        for e in site.get('evidence', []):
+            got = values[e['tip']][i] if e['tip'] in values else None
+            col = columns[i]
+            if got != e['residue'][:3]:
+                logging.getLogger(__name__).warning(f"{catalytic_path}: {e['residue']} of {e['uniprot']} is {got} in the alignment "
+                                   f"(column {col + 1}); rebuild the catalytic sites for this dataset")
+                return None
+    record['values'] = values
+    return record
+
+
+def find_structure_images(df):
+    """Structure images available for the IDs in a dataset's annotation table.
+
+    Lets the tree page know up front which tips have a BGC product or reaction
+    image, instead of asking the server for every possible file name.
+    """
+    index = _structure_image_index()
+    result = {'bgc': {}, 'reaction': {}}
+    columns = {
+        'bgc': [c for c in df.columns if re.sub(r'[^a-z0-9]', '', str(c).lower()) in ('mibig', 'mibigid')],
+        'reaction': [c for c in df.columns if re.sub(r'[^a-z0-9]', '', str(c).lower()) in ('mite', 'miteid')],
+    }
+    for kind, cols in columns.items():
+        for col in cols:
+            for value in df[col].dropna().astype(str).unique():
+                for raw in re.split(r'[;,|]', value):
+                    raw = raw.strip()
+                    if not raw or raw.lower() == 'nan':
+                        continue
+                    candidates = [raw]
+                    if kind == 'bgc':
+                        if raw.isdigit():
+                            candidates = ['BGC' + raw]
+                        candidates.append(candidates[0].split('.')[0])
+                    for cand in candidates:
+                        if cand in index[kind]:
+                            result[kind][raw] = index[kind][cand]
+                            break
+    return result
+
+
+MITE_ID_RE = re.compile(r'MITE\d{7}')
+MIBIG_ID_RE = re.compile(r'BGC\d{7}')
+_MITE_INDEX = None
+
+
+def mite_index(database_dir):
+    """{MITE ID: [{'dataset_id', 'leaf_id', 'source', 'n_proteins', 'primary'}, ...]}, primary first.
+
+    Read once from <database>/mite_index.tsv (made by scripts/build_mite_index.py);
+    restart the app after rebuilding the index. Empty if the file is missing.
+    """
+    global _MITE_INDEX
+    if _MITE_INDEX is not None:
+        return _MITE_INDEX
+    index = {}
+    path = os.path.join(database_dir, 'mite_index.tsv')
+    try:
+        with open(path, newline='') as handle:
+            for row in csv.DictReader(handle, delimiter='\t'):
+                row['primary'] = row.get('primary') == '1'
+                row['n_proteins'] = int(row['n_proteins']) if (row.get('n_proteins') or '').isdigit() else None
+                index.setdefault(row.pop('mite_id'), []).append(row)
+    except OSError:
+        logging.getLogger(__name__).warning(f"No MITE index at {path}; run scripts/build_mite_index.py")
+    for entries in index.values():
+        entries.sort(key=lambda r: not r['primary'])
+    _MITE_INDEX = index
+    return index
+
+
+# MITE annotation fields, by normalised column name, in the order they are shown.
+# Curated and automatic datasets name them differently; whichever are present are used.
+MITE_ANNOTATION_FIELDS = ['enzymename', 'genename', 'tailoring', 'functioncategory', 'description',
+                          'enzymefunction', 'reactiondescription', 'cofactorsorganic', 'cofactorsinorganic',
+                          'product', 'mibigid', 'mibig']
+EMBED_LABEL = 'Tip label'
+
+
+def mibig_ids(df):
+    """MIBiG cluster IDs of every row ('BGC0000033, BGC0000269', without versions; '' for none)."""
+    out = pd.Series([''] * len(df), index=df.index)
+    for col in df.columns:
+        if re.sub(r'[^a-z0-9]', '', str(col).lower()) in ('mibigid', 'mibig'):
+            found = df[col].astype(str).map(lambda v: ', '.join(dict.fromkeys(MIBIG_ID_RE.findall(v))))
+            out = out.where(out != '', found)
+    return out
+
+
+def embed_metadata(df):
+    """The small annotation table sent to an embedded tree.
+
+    Keeps the tip ID, a tip label (the MITE ID for MITE entries; the species for every other tip,
+    after its MIBiG ID if it has one), the species, the MIBiG ID, and the MITE annotation fields,
+    filled for MITE entries only.
+    Returns (table, columns in display order, the MITE annotation columns).
+    """
+    norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
+    mite_cols = [c for c in df.columns if norm[c] in ('mite', 'miteid')]
+    species_col = next((c for c in df.columns if norm[c] == 'species'), None)
+    out = pd.DataFrame({'ID': df['ID'].astype(str)})
+    mite_ids = pd.Series([''] * len(df), index=df.index)
+    for col in mite_cols:
+        found = df[col].astype(str).map(lambda v: ', '.join(MITE_ID_RE.findall(v)))
+        mite_ids = mite_ids.where(mite_ids != '', found)
+    is_mite = mite_ids != ''
+    species = df[species_col].where(df[species_col].notna(), None) if species_col else pd.Series([None] * len(df), index=df.index)
+    mibig = mibig_ids(df)
+    with_mibig = [f"{b} · {s}" if isinstance(s, str) and s.strip() else b for b, s in zip(mibig, species)]
+    labels = species.where(mibig == '', pd.Series(with_mibig, index=df.index, dtype=object))
+    out[EMBED_LABEL] = mite_ids.where(is_mite, labels)
+    out['MITE_ID'] = mite_ids.where(is_mite, None)
+    if species_col:
+        out['Species'] = species
+    annotation_cols = ['MITE_ID']
+    used = set()
+    for field in MITE_ANNOTATION_FIELDS:
+        col = next((c for c in df.columns if norm[c] == field and c not in used), None)
+        if col is None:
+            continue
+        if field in ('mibigid', 'mibig'):
+            continue     # shown for every tip, below
+        values = df[col].where(is_mite & df[col].notna(), None)
+        values = values.where(values.astype(str).str.strip().str.lower() != 'no description', None)
+        if values.notna().any():
+            used.add(col)
+            out[col] = values
+            annotation_cols.append(col)
+    if (mibig != '').any():
+        out['MIBiG_ID'] = mibig.where(mibig != '', None)
+        annotation_cols.append('MIBiG_ID')
+    columns = [EMBED_LABEL] + (['Species'] if species_col else []) + annotation_cols
+    return out, columns, annotation_cols
+
+
+# fields of the one-line summary on a MITE callout: enzyme · tailoring · description (first one present of each)
+MITE_SUMMARY_FIELDS = [('enzymename', 'genename'), ('tailoring', 'functioncategory'), ('description',)]
+
+
+def find_mite_entries(df):
+    """[{'tip', 'mite', 'summary'}] for every MITE ID in a dataset's annotation table.
+
+    summary is e.g. 'AviG4 · Methylation · O-methyltransferase', and mibig the MIBiG cluster IDs
+    (BGC0000033, without the version), for the callout cards on the tree.
+    """
+    norm = {c: re.sub(r'[^a-z0-9]', '', str(c).lower()) for c in df.columns}
+    columns = [c for c in df.columns if norm[c] in ('mite', 'miteid')]
+    if not columns or 'ID' not in df.columns:
+        return []
+    mibig_of = mibig_ids(df)
+    summary_cols = []
+    for options in MITE_SUMMARY_FIELDS:
+        col = next((c for f in options for c in df.columns if norm[c] == f), None)
+        if col:
+            summary_cols.append(col)
+    entries = []
+    for col in columns:
+        for idx, value in df[col].dropna().astype(str).items():
+            ids = MITE_ID_RE.findall(value)
+            if not ids:
+                continue
+            parts = []
+            for scol in summary_cols:
+                v = df.at[idx, scol]
+                v = '' if v is None or v != v else str(v).strip()
+                if v and v.lower() != 'no description' and v not in parts:
+                    parts.append(v)
+            mibig = [b for b in mibig_of[idx].split(', ') if b]
+            for mite_id in ids:
+                entries.append({'tip': str(df.at[idx, 'ID']), 'mite': mite_id, 'mibig': mibig,
+                                'summary': ' · '.join(parts)})
+    return entries
 
 
 def build_bootstrap_mapping(original_nwk, jplace_nwk):
@@ -497,8 +741,11 @@ def register_routes(app):
                 app.logger.error(f"Error in view upload: {e}", exc_info=True)
                 return render_template('view.html', error=f"Error processing files: {str(e)}")
 
+    # The new tree viewer (templates/tree_v2.html) is the default; the previous page stays under /view_render_legacy
+    @app.route('/view_render_legacy/<session_id>', endpoint='view_render_legacy')
     @app.route('/view_render/<session_id>')
     def view_render(session_id):
+        legacy = request.path.startswith('/view_render_legacy')
         try:
             # Get data from session
             view_data = session.get('view_data')
@@ -506,8 +753,8 @@ def register_routes(app):
             if not view_data or view_data.get('session_id') != session_id:
                 return render_template('error.html', error_message="Session expired or invalid. Please upload your files again."), 404
             
-            # Render using phylotree_render template with session data
-            return render_template('phylotree_render.html',
+            return render_template('phylotree_render.html' if legacy else 'tree_v2.html',
+                             legacy_url=url_for('view_render_legacy', session_id=session_id),
                              nwk_data=view_data['tree_content'],
                              metadata=view_data['metadata_json'],
                              metadata_list=view_data['metadata_columns'],
@@ -546,11 +793,20 @@ def register_routes(app):
         session_id = request.args.get('session', 'unknown')
         return render_template('view_client_debug.html', session_id=session_id)
     
+    # Uploaded trees stay in the browser (sessionStorage); the page reads them there.
+    # The new tree viewer is the default, the previous page stays under /view_client_legacy.
+    @app.route('/view_client_legacy', endpoint='view_client_legacy')
     @app.route('/view_client_working')
     def view_client_working():
-        """Working version of client viewer"""
         session_id = request.args.get('session', 'unknown')
-        return render_template('view_client_working.html', session_id=session_id)
+        if request.path.startswith('/view_client_legacy'):
+            return render_template('view_client_working.html', session_id=session_id)
+        return render_template('tree_v2.html',
+                               client_data=True,
+                               legacy_url=url_for('view_client_legacy', session=session_id),
+                               nwk_data='', metadata='[]', metadata_list=[],
+                               datasetDescr='', superfamily_name='', dataset_name='',
+                               source='user', cite=None)
 
     @app.route('/api/datasets')
     def api_datasets():
@@ -733,9 +989,16 @@ def register_routes(app):
                              datasets=[], 
                              pagination=None)
 
+    # The new tree viewer (templates/tree_v2.html) is the default. The previous page stays under
+    # /phylotree_render_legacy for one release; /phylotree_v2 is the old preview address, kept for links.
+    @app.route('/phylotree_render_legacy', methods=['POST','GET'], endpoint='tree_renderer_legacy')
+    @app.route('/phylotree_v2', methods=['GET'], endpoint='tree_renderer_v2')
     @app.route('/phylotree_render', methods=['POST','GET'])
-    def tree_renderer():
-        dataset_id = request.args.get('dataset_id')
+    def tree_renderer(embed_dataset_id=None, embed=False):
+        template_name = 'phylotree_render.html' if request.path.startswith('/phylotree_render_legacy') else 'tree_v2.html'
+        dataset_id = embed_dataset_id or request.args.get('dataset_id')
+        # ?mite=MITE0000048: mark every MITE entry of the tree, this one most of all, and zoom to it
+        mite_focus = (request.args.get('mite') or '').strip().upper() or None
         superfamilyName = request.args.get('superfamily')
         datasetName = request.args.get('dataset')
         
@@ -773,8 +1036,12 @@ def register_routes(app):
                     error_msg = f"Dataset '{datasetName}' not found in superfamily '{superfamilyName}'"
                 else:
                     error_msg = "Missing dataset identification parameters"
-                
+
                 app.logger.error(error_msg)
+                if embed:
+                    return render_template(
+                        'embed_message.html', title="This tree is not available right now",
+                        text="It may have been updated or moved. The PhyloNaP website has the current trees."), 404
                 return render_template('error.html', error_message=error_msg), 404
             
             # Get file paths from the dataset record
@@ -825,15 +1092,59 @@ def register_routes(app):
             # Read metadata
             app.logger.info(f"Reading metadata file: {metadata_path}")
             df = pd.read_csv(metadata_path, sep='\t')
-            metadata_json = df.to_json(orient='records')
-            
             app.logger.info(f"Metadata loaded: {len(df)} rows, {len(df.columns)} columns")
             app.logger.debug(f"Metadata columns: {metadata_columns}")
 
-            return render_template('phylotree_render.html', 
-                             nwk_data=tree_content, 
-                             metadata=metadata_json, 
-                             metadata_list=metadata_columns, 
+            # an embedded tree gets only the tip labels, MIBiG IDs and MITE annotations, not the whole table
+            full_df = df
+            default_tip_label = dataset.get('default_tip_label')
+            mite_columns = []
+            if embed:
+                df, metadata_columns, mite_columns = embed_metadata(full_df)
+                default_tip_label = EMBED_LABEL
+                # empty fields left out: most tips have no MITE annotations
+                metadata_json = json.dumps([{k: v for k, v in row.items() if v is not None and v == v}
+                                            for row in df.to_dict(orient='records')], separators=(',', ':'))
+            else:
+                metadata_json = df.to_json(orient='records')
+
+            structure_images = find_structure_images(df) if template_name == 'tree_v2.html' else None
+
+            # catalytic sites from M-CSA, placed on the alignment by scripts/build_catalytic_sites.py
+            catalytic_sites = None
+            catalytic_path = os.path.join(os.path.dirname(metadata_path), f"{dataset['id']}_catalytic.json")
+            if template_name == 'tree_v2.html' and not embed and os.path.exists(catalytic_path):
+                try:
+                    alignment_link = dataset.get('alignment')
+                    catalytic_sites = load_catalytic_sites(
+                        catalytic_path, os.path.join(database_dir, alignment_link) if alignment_link else None)
+                except Exception as ce:
+                    app.logger.warning(f"Catalytic site file could not be read: {ce}")
+
+            mite = None
+            if template_name == 'tree_v2.html' and (embed or mite_focus):
+                entries = find_mite_entries(full_df)
+                focus = mite_focus if any(e['mite'] == mite_focus for e in entries) else None
+                others = [r['dataset_id'] for r in mite_index(database_dir).get(focus, [])
+                          if r['dataset_id'] != dataset['id']] if focus else []
+                mite = {'focus': focus, 'entries': entries, 'otherDatasets': sorted(set(others)),
+                        'columns': mite_columns}
+                mite_tips = {e['tip'] for e in entries}
+                # tips of characterised clusters that are not MITE entries: {tip: 'BGC0000033'}
+                mite['mibig'] = {tip: bgc for tip, bgc in zip(full_df['ID'].astype(str), mibig_ids(full_df))
+                                 if bgc and tip not in mite_tips}
+
+            return render_template(template_name,
+                             embed=embed,
+                             mite=mite,
+                             dataset_id=dataset['id'],
+                             structure_images=structure_images,
+                             catalytic_sites=catalytic_sites,
+                             tree_model=dataset.get('tree_model'),
+                             default_tip_label=default_tip_label,
+                             nwk_data=tree_content,
+                             metadata=metadata_json,
+                             metadata_list=metadata_columns,
                              datasetDescr=datasetDescr,
                              rooting_method=rooting_method,
                              superfamily_name=dataset['superfamily_name'],
@@ -849,6 +1160,78 @@ def register_routes(app):
             app.logger.error(f"Error in tree_renderer: {e}", exc_info=True)
             return render_template('error.html', 
                              error_message=f"Error loading tree data: {str(e)}"), 500
+    # ---------- embedding in other websites ----------
+    #
+    # /embed/tree/<PT id>      a tree, as a page made to sit in an <iframe> on another site
+    # /embed/mite/<MITE id>    the tree that holds this MITE entry, zoomed to it
+    # /api/mite/<MITE id>      where a MITE entry is, as JSON
+    #
+    # Which sites may frame these pages: EMBED_FRAME_ANCESTORS in the config (default: any).
+
+    def _embed_headers(response):
+        ancestors = app.config.get('EMBED_FRAME_ANCESTORS', '*')
+        response.headers['Content-Security-Policy'] = f"frame-ancestors {ancestors}"
+        response.headers.pop('X-Frame-Options', None)
+        return response
+
+    @app.route('/embed/tree/<dataset_id>')
+    def embed_tree(dataset_id):
+        result = tree_renderer(embed_dataset_id=dataset_id, embed=True)
+        response = app.make_response(result)
+        return _embed_headers(response)
+
+    @app.route('/embed/mite/<mite_id>')
+    def embed_mite(mite_id):
+        mite_id = mite_id.strip().upper()
+        entries = mite_index(app.config['DATABASE_DIR']).get(mite_id)
+        if not entries:
+            # a normal state, not an error: most MITE entries have no tree yet
+            response = app.make_response(render_template(
+                'embed_message.html', title=f"No PhyloNaP tree for {mite_id} yet",
+                text="PhyloNaP doesn't have a tree with this enzyme yet. "
+                     "When its enzyme family is added, the tree will show up here."))
+            return _embed_headers(response)
+        args = request.args.to_dict()
+        args['mite'] = mite_id
+        return redirect(url_for('embed_tree', dataset_id=entries[0]['dataset_id'], **args))
+
+    @app.route('/api/mite/<mite_id>')
+    def api_mite(mite_id):
+        mite_id = mite_id.strip().upper()
+        entries = mite_index(app.config['DATABASE_DIR']).get(mite_id)
+        if not entries:
+            response = jsonify({'mite_id': mite_id, 'error': 'not found'})
+            response.status_code = 404
+        else:
+            primary = entries[0]
+            response = jsonify({
+                'mite_id': mite_id,
+                'dataset_id': primary['dataset_id'],
+                'leaf_id': primary['leaf_id'],
+                'embed_url': url_for('embed_mite', mite_id=mite_id, _external=True),
+                'tree_url': url_for('tree_renderer', dataset_id=primary['dataset_id'], mite=mite_id, _external=True),
+                'other_datasets': [{'dataset_id': r['dataset_id'], 'leaf_id': r['leaf_id']} for r in entries[1:]],
+            })
+        response.headers['Access-Control-Allow-Origin'] = '*'
+        return response
+
+    @app.after_request
+    def compress_response(response):
+        """gzip text responses: a large tree page is several times smaller over the network."""
+        if (response.direct_passthrough or response.status_code < 200 or response.status_code >= 300
+                or 'Content-Encoding' in response.headers
+                or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()
+                or not (response.mimetype or '').startswith(('text/', 'application/json', 'application/javascript'))):
+            return response
+        data = response.get_data()
+        if len(data) < 2048:
+            return response
+        response.set_data(gzip.compress(data, compresslevel=6))
+        response.headers['Content-Encoding'] = 'gzip'
+        response.headers['Content-Length'] = str(len(response.get_data()))
+        response.vary.add('Accept-Encoding')
+        return response
+
     @app.route('/download/alignment/<dataset_id>')
     def download_alignment(dataset_id):
         try:
@@ -1298,8 +1681,40 @@ def register_routes(app):
                 response['summary'] = None
         
         return jsonify(response)
+    def _placement_file(job_id, query, tree_id, filename):
+        """Path of a file in a placement result folder, or None if it is missing or the request is malformed."""
+        parts = [job_id, query, tree_id]
+        if any((not part) or '/' in part or '\\' in part or part in ('.', '..') for part in parts):
+            return None
+        base = os.path.realpath(app.config['TMP_DIR'])
+        folder = os.path.realpath(os.path.join(base, *parts))
+        if not folder.startswith(base + os.sep) or not os.path.isfile(os.path.join(folder, filename)):
+            return None
+        return folder, filename
+
+    @app.route('/download/aligned_query/<job_id>/<query>/<tree_id>')
+    def download_aligned_query(job_id, query, tree_id):
+        """The query sequence aligned to the reference alignment of a tree."""
+        found = _placement_file(job_id, query, tree_id, f'{query}_al.fa')
+        if not found:
+            return "Aligned query not found", 404
+        return send_from_directory(found[0], found[1], as_attachment=True)
+
+    @app.route('/download/placement/<job_id>/<query>/<tree_id>')
+    def download_placement(job_id, query, tree_id):
+        """The placement result (.jplace) of a query on a tree."""
+        found = _placement_file(job_id, query, tree_id, 'epa_result.jplace')
+        if not found:
+            return "Placement file not found", 404
+        return send_from_directory(found[0], found[1], as_attachment=True)
+
+    # The new tree viewer (templates/tree_v2.html) is the default. The previous page stays under
+    # /jplace_render_legacy for one release; /jplace_v2 is the old preview address, kept for links.
+    @app.route('/jplace_render_legacy', endpoint='jplace_render_legacy')
+    @app.route('/jplace_v2', endpoint='jplace_render_v2')
     @app.route('/jplace_render.html')
     def jplace_render():
+        use_v2 = not request.path.startswith('/jplace_render_legacy')
         jobId = request.args.get('jobId')
         query = request.args.get('query')
         treeId = request.args.get('treeId')
@@ -1378,7 +1793,12 @@ def register_routes(app):
                     except Exception as bse:
                         app.logger.warning(f"Bootstrap mapping failed: {bse}")
 
-            return render_template('jplace_render.html', 
+            return render_template('tree_v2.html' if use_v2 else 'jplace_render.html',
+                             dataset_id=treeId,
+                             default_tip_label=dataset.get('default_tip_label'),
+                             structure_images=find_structure_images(df) if use_v2 else None,
+                             tree_model=dataset.get('tree_model'),
+                             placement={'jobId': jobId, 'query': query, 'treeId': treeId},
                              nwk_data=jplace_content, 
                              metadata=metadata_json, 
                              metadata_list=metadata_columns, 

@@ -1,0 +1,78 @@
+{
+ "_help": "Fill in the values in <angle brackets>, delete what you don't need, save as <dataset folder>/<DATASET_ID>_catalytic.json and run: python scripts/build_catalytic_sites.py --db-dir <PhyloNaP_database> --from <DATASET_ID> <DATASET_ID>. That adds the alignment columns and checks every residue against the full sequences. Fields starting with _ are help and are dropped. See README.md next to this file.",
+
+ "source": "<where the sites come from, one sentence: e.g. 'Mutagenesis in Smith et al. 2024' or 'AlphaFold3 model + Boltz co-fold, 2026-11'>",
+ "source_label": "<a few words for the section title, shown as 'Catalytic site (...)': e.g. 'literature', 'structure models'>",
+ "source_url": "<link to the paper, database entry or record; or leave empty>",
+ "retrieved": "<YYYY-MM-DD>",
+ "caveat": "<optional: a sentence shown under the key, e.g. 'No position is supported by an experimental structure.' Delete the line if not needed>",
+
+ "_evidence_types_help": "Optional. The kinds of evidence used below (evidence_type of a reference or a residue), each with the sentence shown on the page. Rename, delete or add as needed.",
+ "evidence_types": {
+  "experimental": "<e.g. measured in vitro or by mutagenesis on this protein>",
+  "structure_model": "<e.g. contact seen in a modelled structure with the substrate>",
+  "literature": "<e.g. reported in the literature for this protein>"
+ },
+
+ "_references_help": "One entry per reference protein: a sequence of this dataset whose residues you describe. tip is its ID in the tree (as in the annotation table). uniprot and mcsa_id may stay empty / null.",
+ "references": [
+  {
+   "tip": "<PE0000000000: tip ID of the reference sequence>",
+   "uniprot": "<UniProt accession, or empty>",
+   "mcsa_id": null,
+   "enzyme_name": "<short name first, then details after a comma: e.g. 'HynE, beta-hydroxylase of the hypeptin pathway'>",
+   "ec": [],
+   "url": "<link for this protein (MIBiG, UniProt, paper); or empty>",
+   "evidence_type": "<one key of evidence_types, or delete the line>",
+   "note": "<optional: one or two sentences about this reference>"
+  }
+ ],
+
+ "_sites_help": "One entry per position. evidence lists what is known for each reference protein at this position (several entries when several references have a residue here). residue = three-letter code + number in the FULL sequence of that tip (the .fasta file, not the alignment), e.g. His103; resid = the same number. column and name are filled in by the script.",
+ "sites": [
+  {
+   "site_group": "<optional: group shown before the roles, e.g. 'metal centre', 'substrate binding'; or delete the line>",
+   "evidence": [
+    {
+     "tip": "<PE0000000000: the reference tip, as in references>",
+     "uniprot": "<same as in references, or empty>",
+     "residue": "<His103>",
+     "resid": 103,
+     "mcsa_id": null,
+     "roles": "<comma-separated roles, e.g. 'metal ligand' or 'proton acceptor, proton donor'>",
+     "note": "<what this residue does, one or two sentences>",
+     "location": "<optional: part of the residue that acts, e.g. 'side chain'; or empty>",
+     "evidence_type": "<one key of evidence_types, or delete the line>"
+    }
+   ]
+  },
+  {
+   "_help": "A position where two reference proteins have a residue: one evidence entry for each.",
+   "site_group": "<optional>",
+   "evidence": [
+    {
+     "tip": "<first reference tip>",
+     "uniprot": "",
+     "residue": "<Glu105>",
+     "resid": 105,
+     "mcsa_id": null,
+     "roles": "<roles>",
+     "note": "<note>",
+     "location": "",
+     "evidence_type": "<key>"
+    },
+    {
+     "tip": "<second reference tip>",
+     "uniprot": "",
+     "residue": "<Asp131>",
+     "resid": 131,
+     "mcsa_id": null,
+     "roles": "<roles>",
+     "note": "<note>",
+     "location": "",
+     "evidence_type": "<key>"
+    }
+   ]
+  }
+ ]
+}

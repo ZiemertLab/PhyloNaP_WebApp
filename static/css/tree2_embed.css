@@ -1,0 +1,232 @@
+/* PhyloNaP tree viewer inside an <iframe> on another website (templates/embed_base.html). */
+
+html, body.tv-embed {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+  color: #1f2328;
+}
+
+.tv-embed-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  height: 38px;
+  padding: 0 10px;
+  border-bottom: 1px solid #e3e4e8;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.tv-embed-brand {
+  font-weight: 700;
+  color: #7b1b38;
+  text-decoration: none;
+}
+
+.tv-embed-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-embed-id {
+  color: #6b7280;
+  margin-left: 4px;
+}
+
+.tv-embed-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #6b7280;
+}
+
+.tv-embed-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  border-radius: 50%;
+  border: 1.5px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  background: #116789;  /* MITE teal */
+}
+
+.tv-embed-dot.is-focus {
+  margin-left: 0;
+  background: #7b1b38;  /* PhyloNaP burgundy */
+}
+
+.tv-embed-dot.is-mibig {
+  background: #8dbccd;  /* lighter teal */
+}
+
+.tv-embed-also select {
+  margin-left: 4px;
+  font: inherit;
+  padding: 1px 4px;
+}
+
+.tv-embed-spacer {
+  flex: 1 1 auto;
+}
+
+.tv-embed-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid #e3e4e8;
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2328;
+  font: inherit;
+  line-height: 24px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.tv-embed-btn:hover,
+.tv-embed-btn[aria-pressed="true"] {
+  border-color: #7b1b38;
+  color: #7b1b38;
+}
+
+.tv-embed-open {
+  background: #7b1b38;
+  border-color: #7b1b38;
+  color: #fff;
+}
+
+.tv-embed-open:hover {
+  color: #fff;
+  opacity: 0.9;
+}
+
+/* the viewer fills the frame; the side panel opens over the tree */
+
+.tv-embed .container-fluid,
+.tv-embed .tv-layout {
+  padding: 0;
+}
+
+.tv-embed .tv-layout {
+  position: relative;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.tv-embed .tv-main {
+  height: auto;
+}
+
+.tv-embed .tv-divider,
+.tv-embed [data-tv-rect-only].tv-group,
+.tv-embed #tv-values-group,
+.tv-embed #tv-export-open {
+  display: none;
+}
+
+.tv-embed .tv-panel {
+  display: none;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(340px, 92vw) !important;
+  z-index: 20;
+  box-shadow: -6px 0 18px rgba(0, 0, 0, 0.14);
+}
+
+.tv-embed.tv-embed-panel-open .tv-panel {
+  display: block;
+}
+
+@media (max-width: 760px) {
+  .tv-embed .tv-layout {
+    height: calc(100vh - 39px) !important;
+  }
+
+  .tv-embed .tv-main {
+    height: auto;
+  }
+
+  .tv-embed-legend,
+  .tv-embed-id {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .tv-embed-title,
+  .tv-embed-also,
+  #tv-mibig-dots {
+    display: none;
+  }
+}
+
+.tv-embed-more {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid #116789;  /* MITE teal */
+  background: #f1f7f9;
+  color: #4b5563;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tv-embed-more a {
+  color: #7b1b38;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.tv-embed-more a:hover {
+  text-decoration: underline;
+}
+
+/* MITE entries on the tree */
+
+.tv-marker.tv-mite {
+  cursor: default;
+}
+
+/* message page (no tree for a MITE entry, missing dataset) */
+
+.tv-embed-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: calc(100% - 39px);
+  padding: 16px;
+  text-align: center;
+  color: #6b7280;
+}
+
+.tv-embed-message-icon {
+  width: 56px;
+  height: 42px;
+  margin-bottom: 12px;
+  color: #116789;  /* MITE teal */
+  opacity: 0.45;
+}
+
+.tv-embed-message h1 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2328;
+}
+
+.tv-embed-message p {
+  max-width: 420px;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.tv-embed-btn[hidden] {
+  display: none;
+}

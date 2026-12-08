@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PhyloNaP tree</title>
+  <link href="{{ url_for('static', filename='css/tree2_embed.css') }}?v=6" rel="stylesheet">
+</head>
+<body class="tv-embed">
+  <header class="tv-embed-bar">
+    <a class="tv-embed-brand" href="{{ url_for('home', _external=True) }}" target="_blank" rel="noopener" title="PhyloNaP: phylogenies of natural product enzymes">PhyloNaP</a>
+    <span class="tv-embed-spacer"></span>
+    <a class="tv-embed-btn" href="{{ url_for('home', _external=True) }}" target="_blank" rel="noopener">Browse PhyloNaP&nbsp;&#8599;</a>
+  </header>
+  <main class="tv-embed-message">
+    <svg class="tv-embed-message-icon" viewBox="0 0 64 48" aria-hidden="true">
+      <path d="M4 24 H16 M16 10 V38 M16 10 H34 M16 38 H30 M34 4 V16 M34 4 H58 M34 16 H52 M30 32 V44 M30 32 H46 M30 44 H56"
+            fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>
+    <h1>{{ title }}</h1>
+    {% if text %}<p>{{ text }}</p>{% endif %}
+  </main>
+</body>
+</html>
